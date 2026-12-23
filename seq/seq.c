@@ -5,7 +5,11 @@
 
 /* (3.3.7) what only the interface calls (editing, never while a save has the flash window off): run from the window,
  * the RAM's room kept for what plays (tools/xipcheck.py checks the rule) */
+#if defined(SLOOP_BROWSER) && defined(__APPLE__)
+#define SEQ_COLD                         /* native browser tests use Mach-O, not the flash section */
+#else
 #define SEQ_COLD __attribute__((section(".xtext.seq")))
+#endif
 static float tick_per_frame(const seq_t *s) { return s->bpm * 4.0f * (float)SEQ_TPS / 60.0f / s->rate; }
 
 SEQ_COLD void seq_init(seq_t *s, float rate, float bpm, seq_hist *hist)

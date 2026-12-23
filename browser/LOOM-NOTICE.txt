@@ -1,0 +1,16 @@
+JACQUARD oscillator, built-in wavetable data, preset recipes and mono low-pass filters
+adapted from LOOM-8, revision 1e1f17d:
+https://github.com/charlesvestal/fm1-loom
+Copyright (C) 2026 Charles Vestal.
+
+The covered source files in browser/loom/ and browser/jacquard_presets.h are licensed under the Mozilla
+Public License, version 2.0. See MPL-2.0.txt or
+https://www.mozilla.org/MPL/2.0/.
+
+The corresponding source is available in the SLOOP 3 firmware fork:
+https://github.com/andy-stewart-design/sloop3-fm1
+See browser/loom/ and browser/jacquard_presets.h in the revision used to build
+this distribution. The port keeps the nine LOOM tables and built-in oscillator
+math. User sample tables and the firmware resource fallback are omitted;
+filter/oscillator primitives are shared with a SLOOP voice adapter that
+smooths controls and provides its own single-knob drive and gain staging.

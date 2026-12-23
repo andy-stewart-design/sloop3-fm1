@@ -10,10 +10,13 @@ const int32_t *render(void);
 void master(float value);
 void mix_gain(float value);
 float limiter(void);
+/* Tracks are 0..7. Either preset kind can be loaded on any track. */
 void preset(int track, int id);
 void param(int track, int id, int value);
+int modulate(int track, int id, int kind, float low, float high, float period,
+             float attack, float decay, float sustain, float release, int loop);
 void note(int track, int midi, int velocity);
-void hit(int lane, int velocity);
+void hit(int track, int lane, int velocity);
 void panic(void);
 int voices(void);
 
@@ -23,6 +26,8 @@ void transport(int on);
 void fill(int on);
 int position(int track);
 void mixer(int track, float level, float pan, int mute);
+/* Sends are 0..127 for either preset kind; invalid calls leave targets unchanged. */
+int sends(int track, int chorus, int delay, int reverb);
 /* 128 records: tick LE16, length LE16, note, velocity, condition, 1. */
 uint8_t *pattern_buffer(void);
 int pattern(int track, int steps, int division, int count);

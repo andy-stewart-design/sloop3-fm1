@@ -90,9 +90,7 @@ function pattern(length, division, events = []) {
 const peak = (samples) =>
   samples.reduce((max, x) => Math.max(max, Math.abs(x)), 0);
 
-test("irregular worklet quanta preserve interleaved PCM and forward commands in order", () => {
-  assert.equal(defaultMaster, 10 ** (2 / 20));
-  assert.throws(() => new Renderer(module, 48000), /44\.1 kHz/);
+function matchedInstrument() {
   const sloop = instrument();
   const dsp = new WebAssembly.Instance(module).exports;
   dsp._initialize?.();
@@ -115,6 +113,20 @@ test("irregular worklet quanta preserve interleaved PCM and forward commands in 
     return [left, right];
   }
 
+  return {
+    sloop,
+    dsp,
+    compare,
+    discard: () => {
+      offset = pcm.length;
+    },
+  };
+}
+
+test("irregular worklet quanta preserve interleaved PCM and forward commands in order", () => {
+  assert.equal(defaultMaster, 10 ** (2 / 20));
+  assert.throws(() => new Renderer(module, 48000), /44\.1 kHz/);
+  const { sloop, dsp, compare, discard } = matchedInstrument();
   sloop.send("preset", 0, 0);
   dsp.preset(0, 0);
   sloop.send("param", 0, 8, 0);
@@ -133,8 +145,8 @@ test("irregular worklet quanta preserve interleaved PCM and forward commands in 
 
   sloop.send("note", 0, 60, 0);
   dsp.note(0, 60, 0);
-  sloop.send("hit", 0, 106);
-  dsp.hit(0, 106);
+  sloop.send("hit", 7, 0, 106);
+  dsp.hit(7, 0, 106);
   sloop.send("master", 0.5);
   dsp.master(0.25);
   compare(9053);
@@ -142,7 +154,7 @@ test("irregular worklet quanta preserve interleaved PCM and forward commands in 
 
   sloop.send("panic");
   dsp.panic();
-  offset = pcm.length;
+  discard();
   compare(2499);
   assert.equal(sloop.meter.voices, 0);
 });
@@ -155,6 +167,9 @@ test("Play reports native positions after render, and eight-byte events honor fi
   sloop.send("pattern", 0, synth);
   sloop.send("pattern", 1, pattern(1, 2));
   sloop.send("pattern", 4, pattern(5, 4));
+  sloop.send("pattern", 5, pattern(2, 2));
+  sloop.send("pattern", 6, pattern(1, 2));
+  sloop.send("pattern", 7, pattern(7, 4));
   assert.throws(() => sloop.send("pattern", 0, pattern(0, 2)), /rejected/);
   for (const length of [7, 9, 129 * 8]) {
     assert.throws(
@@ -168,12 +183,12 @@ test("Play reports native positions after render, and eight-byte events honor fi
   sloop.render(2511);
   assert.deepEqual(sloop.messages.slice(0, 2), [
     "ready",
-    { positions: [0, 0, 0, 0, 0] },
+    { positions: [0, 0, 0, 0, 0, 0, 0, 0] },
   ]);
   assert.equal(sloop.messages[2], sloop.meter);
   assert.equal(sloop.meter.voices, 0);
   renderFrames(sloop, 5299);
-  assert.deepEqual(sloop.positions.at(-1), [2, 0, 2, 2, 1]);
+  assert.deepEqual(sloop.positions.at(-1), [2, 0, 2, 2, 1, 0, 0, 1]);
 
   sloop.send("transport", false);
   const stopped = sloop.positions.length;
@@ -183,13 +198,131 @@ test("Play reports native positions after render, and eight-byte events honor fi
   sloop.send("transport", true);
   const [left] = renderFrames(sloop, 2599);
   assert.ok(peak(left) > 0);
-  assert.deepEqual(sloop.positions[stopped], [0, 0, 0, 0, 0]);
+  assert.deepEqual(sloop.positions[stopped], [0, 0, 0, 0, 0, 0, 0, 0]);
   assert.equal(sloop.meter.voices, 1);
   sloop.send("panic");
   const panicked = sloop.positions.length;
   renderFrames(sloop, 2477);
   assert.equal(sloop.positions.length, panicked);
   assert.equal(sloop.meter.voices, 0);
+});
+
+test("hits route to either kit, and the default kit slot can become a synth", () => {
+  const kit909 = 159;
+  function take(track, lane = 0, velocity = 106) {
+    const { sloop, dsp, compare } = matchedInstrument();
+    for (const [slot, pan] of [
+      [0, -100],
+      [7, 100],
+    ]) {
+      sloop.send("preset", slot, kit909);
+      dsp.preset(slot, kit909);
+      sloop.send("mixer", slot, { level: 70, pan, mute: false });
+      dsp.mixer(slot, 0.7, pan / 100, 0);
+    }
+    sloop.send("hit", track, lane, velocity);
+    dsp.hit(track, lane, velocity);
+    return compare(9031);
+  }
+  const first = take(0);
+  const last = take(7);
+  assert.ok(peak(first[0]) > peak(first[1]));
+  assert.ok(peak(last[1]) > peak(last[0]));
+  assert.notDeepEqual(take(0, 2), first);
+  assert.notDeepEqual(take(0, 0, 53), first);
+
+  const { sloop, dsp, compare } = matchedInstrument();
+  sloop.send("note", 7, 0, 100); // Kit: live notes must not become hits.
+  dsp.note(7, 0, 100);
+  assert.equal(peak(compare(2432)[0]), 0);
+  sloop.send("preset", 7, 0);
+  dsp.preset(7, 0);
+  sloop.send("hit", 7, 0, 100); // Synth: hits must not become notes.
+  dsp.hit(7, 0, 100);
+  assert.equal(peak(compare(2432)[0]), 0);
+  sloop.send("note", 7, 60, 100);
+  dsp.note(7, 60, 100);
+  assert.ok(peak(compare(2432)[0]) > 0);
+});
+
+test("changing a playing track's role clears its events without restarting its clock", () => {
+  const sloop = instrument();
+  sloop.send("tempo", 240);
+  sloop.send("preset", 0, 0);
+  // Pitch 0 would also be a valid drum lane if the old event survived.
+  sloop.send("pattern", 0, pattern(7, 2, [[0, 384, 0, 100, 0]]));
+  sloop.send("pattern", 7, pattern(5, 4));
+  sloop.send("transport", true);
+  assert.ok(peak(renderFrames(sloop, 8064)[0]) > 0);
+  assert.equal(sloop.meter.voices, 1);
+  assert.equal(sloop.positions.at(-1)[0], 2);
+
+  sloop.send("preset", 0, 159);
+  assert.throws(
+    () => sloop.send("pattern", 0, pattern(7, 2, [[0, 96, 16, 100, 0]])),
+    /rejected/,
+  );
+  assert.equal(peak(renderFrames(sloop, 2432)[0]), 0);
+  assert.equal(sloop.meter.voices, 0);
+  assert.equal(sloop.positions.at(-1)[0], 3);
+  assert.equal(sloop.positions.at(-1)[7], 1);
+  // Cross the next loop start: the old pitch must not retrigger as a lane.
+  assert.equal(peak(renderFrames(sloop, 15000)[0]), 0);
+});
+
+test("Jacquard modulation, filter and each send change PCM like direct WASM", () => {
+  const jacquard = 195;
+  const source = [1, 8, 119, -3, 0, 0, 0, 0, 0];
+  function take({ modulate = false, filter = 2, sends = [0, 0, 0] } = {}) {
+    const { sloop, dsp, compare } = matchedInstrument();
+    const track = 6;
+    sloop.send("preset", track, jacquard);
+    dsp.preset(track, jacquard);
+    for (const [id, value] of [
+      [0, 3],
+      [1, 40],
+      [4, 84],
+      [6, filter],
+    ]) {
+      sloop.send("param", track, id, value);
+      dsp.param(track, id, value);
+    }
+    if (modulate) {
+      sloop.send("modulate", track, 1, source);
+      assert.equal(dsp.modulate(track, 1, ...source), 1);
+    }
+    sloop.send("sends", track, sends);
+    assert.equal(dsp.sends(track, ...sends), 1);
+    sloop.send("note", track, 60, 100);
+    dsp.note(track, 60, 100);
+    return compare(32779);
+  }
+  const dry = take();
+  assert.ok(peak(dry[0]) > 0);
+  assert.notDeepEqual(take({ modulate: true }), dry);
+  assert.notDeepEqual(take({ filter: 3 }), dry);
+  for (const sends of [
+    [127, 0, 0],
+    [0, 127, 0],
+    [0, 0, 127],
+  ]) {
+    assert.notDeepEqual(take({ sends }), dry, `sends ${sends}`);
+  }
+
+  const sloop = instrument();
+  assert.throws(
+    () => sloop.send("sends", 7, [0, 0, 128]),
+    /Invalid send level/,
+  );
+  assert.throws(
+    () => sloop.send("modulate", 6, 1, source),
+    /Invalid Jacquard modulation/,
+  );
+  sloop.send("preset", 6, jacquard);
+  assert.throws(
+    () => sloop.send("modulate", 6, 1, [1, 0, 127, 0, 0, 0, 0, 0, 0]),
+    /Invalid Jacquard modulation/,
+  );
 });
 
 test("meters measure delivered stereo and reset loudness explicitly and on Play", () => {

@@ -6,20 +6,21 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BROWSER = ROOT / 'browser'
 BUILD = ROOT / 'build/browser'
 WASM = BUILD / 'sloop3.wasm'
-EXPORTS = 'init rate frames render preset param note hit panic voices master mix_gain limiter tempo transport fill position mixer pattern_buffer pattern'.split()
-CFLAGS = ['-O2', '-std=c11', '-ffp-contract=off', '-I', ROOT]
+EXPORTS = 'init rate frames render preset param modulate note hit panic voices master mix_gain limiter tempo transport fill position mixer sends pattern_buffer pattern'.split()
+CFLAGS = ['-O2', '-std=c11', '-ffp-contract=off', '-DSLOOP_BROWSER', '-I', ROOT]
 
 
 def sources():
     engine = re.search(r'^ENGINE\s*=\s*(.+)$', (ROOT / 'Makefile').read_text(), re.M)[1]
-    return [ROOT / f for f in engine.split() + ['app/presets.c', 'app/preset_data.c']]
+    return [ROOT / f for f in engine.split() + ['app/presets.c', 'app/preset_data.c']] + [
+        BROWSER / 'jacquard.c', BROWSER / 'modulation.c',
+    ]
 
 
 def sample_include(tmp):
@@ -39,13 +40,7 @@ def build_native(output, *extra, adapter_include=None):
     """Compile firmware with extra sources/flags; include the adapter if requested."""
     adapter = []
     if adapter_include is not None:
-        seq = ROOT / 'seq/seq.c'
-        if sys.platform == 'darwin':
-            # Firmware's flash section is ELF-only; leave the source untouched.
-            local_seq = adapter_include / 'seq.c'
-            local_seq.write_text(seq.read_text().replace('__attribute__((section(".xtext.seq")))', ''))
-            seq = local_seq
-        adapter = ['-I', adapter_include, '-I', ROOT / 'seq', BROWSER / 'adapter.c', seq]
+        adapter = ['-I', adapter_include, BROWSER / 'adapter.c', ROOT / 'seq/seq.c']
     run(os.environ.get('CC', 'clang'), *CFLAGS, *sources(), *adapter, *extra, '-lm', '-o', output)
 
 

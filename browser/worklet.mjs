@@ -178,6 +178,7 @@ export class Loudness {
   }
 }
 
+export const trackCount = 8;
 export const defaultMaster = 10 ** (2 / 20);
 
 // Measure delivered samples, not entire blocks (a quantum may end mid-block).
@@ -235,7 +236,9 @@ export class Renderer {
   }
 
   positions() {
-    return [0, 1, 2, 3, 4].map((track) => this.dsp.position(track));
+    return Array.from({ length: trackCount }, (_, track) =>
+      this.dsp.position(track),
+    );
   }
 
   get voices() {
@@ -256,6 +259,9 @@ export class Renderer {
         break;
       case "fill":
         this.dsp.fill(Number(a));
+        break;
+      case "sends":
+        if (!this.dsp.sends(a, ...b)) throw new Error("Invalid send level");
         break;
       case "mixer":
         this.dsp.mixer(a, b.level / 100, b.pan / 100, Number(b.mute));
@@ -283,11 +289,15 @@ export class Renderer {
       case "param":
         this.dsp.param(a, b, c);
         break;
+      case "modulate":
+        if (!this.dsp.modulate(a, b, ...c))
+          throw new Error("Invalid Jacquard modulation");
+        break;
       case "note":
         this.dsp.note(a, b, c);
         break;
       case "hit":
-        this.dsp.hit(a, b);
+        this.dsp.hit(a, b, c);
         break;
       case "panic":
         this.resetAtStart = false;

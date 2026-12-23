@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "adapter.h"
 #include "controls.h"
+#include "jacquard_presets.h"
 #include "reference.h"
 #include "app/presets.h"
 #include "engine/sample.h"
@@ -11,8 +12,8 @@ _Static_assert(GB_BLOCK == 64, "the adapter ABI renders 64 frames");
 _Static_assert(SP_ATK == 8 && SP_DEC == 9 && SP_SUS == 10 && SP_REL == 11 && SP_TRIM == 15,
                "the adapter ABI uses firmware parameter IDs");
 
-enum { DRUM_TRACK = 4, RECORD_BYTES = 8 };
-_Static_assert(SEQ_NTRK == DRUM_TRACK + 1 && GB_NTRACK >= SEQ_NTRK, "track layout");
+enum { DEFAULT_KIT_TRACK = 7, RECORD_BYTES = 8 };
+_Static_assert(SEQ_NTRK == 8 && GB_NTRACK == SEQ_NTRK && GB_NVOICE == 32, "track and voice layout");
 static gb_sound sound;
 static seq_t sequencer;
 static uint8_t records[SEQ_PATEV * RECORD_BYTES];
@@ -51,7 +52,7 @@ void init(void)
     seq_init(&sequencer, GB_SR, 120.0f, NULL);  /* No history; quant defaults to 0. */
     sequencer.note_on = sequence_on;
     sequencer.note_off = sequence_off;
-    gb_patch_default(&sound.trk[DRUM_TRACK].patch, ENG_DRUM);
+    gb_patch_default(&sound.trk[DEFAULT_KIT_TRACK].patch, ENG_DRUM);
     initialized = 1;
 }
 
@@ -68,6 +69,7 @@ const int32_t *render(void)
             seq_advance(&sequencer, GB_BLOCK);
         }
         snd_render(&sound, output);
+        mod_clock(sequencer.playing ? (double)sequencer.pos / (65536.0 * SEQ_BAR) : -1.0, sequencer.bpm);
     }
     return output;
 }
@@ -83,6 +85,7 @@ void tempo(int bpm)
 void transport(int on)
 {
     if (!initialized) return;
+    if (on) mod_play();
     seq_play(&sequencer, on != 0);
     sound.playing = (uint8_t)sequencer.playing;
     sound.bar = 0;
@@ -115,7 +118,20 @@ void mixer(int track, float level, float pan, int mute)
     seq_mute(&sequencer, track, mute);
 }
 
+int sends(int track, int chorus, int delay, int reverb)
+{
+    if (!initialized || (unsigned)track >= SEQ_NTRK ||
+        (unsigned)chorus > 127 || (unsigned)delay > 127 || (unsigned)reverb > 127) return 0;
+    gb_track *t = &sound.trk[track];
+    sm_set(&t->send_cho, (float)chorus * (1.0f / 127.0f));
+    sm_set(&t->send_dly, (float)delay * (1.0f / 127.0f));
+    sm_set(&t->send_rev, (float)reverb * (1.0f / 127.0f));
+    return 1;
+}
+
 uint8_t *pattern_buffer(void) { return records; }
+
+static int is_kit(int track) { return sound.trk[track].patch.engine == ENG_DRUM; }
 
 static int le16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
@@ -138,7 +154,7 @@ int pattern(int track, int steps, int division, int count)
         const uint8_t *r = records + i * RECORD_BYTES;
         int tick = le16(r), len = le16(r + 2);
         if (tick >= steps * SEQ_TPS || len < 1 || len > SEQ_MAXSTEPS * SEQ_TPS ||
-            r[4] > (track == DRUM_TRACK ? 15 : 127) || r[5] < 1 || r[5] > 127 ||
+            r[4] > (is_kit(track) ? 15 : 127) || r[5] < 1 || r[5] > 127 ||
             !valid_condition(r[6]) || r[7] != 1) return 0;
         int j = i;
         while (j > 0 && le16(records + order[j - 1] * RECORD_BYTES) > tick) { order[j] = order[j - 1]; --j; }
@@ -180,12 +196,19 @@ float limiter(void) { return initialized ? sound.lim_gain : 1.0f; }
 
 void preset(int track, int id)
 {
-    if (!initialized || (unsigned)track > DRUM_TRACK || (unsigned)id > (unsigned)gb_npresets) return;
+    if (!initialized || (unsigned)track >= SEQ_NTRK) return;
     int reference = id == gb_npresets;
-    int engine = reference ? ENG_VA : gb_presets[id].engine;
-    if ((engine == ENG_DRUM) != (track == DRUM_TRACK)) return;
-
-    memset(sequencer.t[track].sounding, 0, sizeof sequencer.t[track].sounding);
+    const jacquard_recipe *recipe = jacquard_preset(id);
+    if ((unsigned)id >= (unsigned)gb_npresets && !reference && !recipe) return;
+    int engine = recipe ? ENG_JACQUARD : reference ? ENG_VA : gb_presets[id].engine;
+    mod_reset(track);
+    seq_track *seq = &sequencer.t[track];
+    if ((engine == ENG_DRUM) != is_kit(track)) {
+        /* Clear events, not the track clock: lane numbers are not MIDI notes. */
+        seq_clear(&sequencer, track);
+        memset(seq->rat, 0, sizeof seq->rat);
+    }
+    memset(seq->sounding, 0, sizeof seq->sounding);
 
     /* Drop this track's voices and stolen tails before replacing their patch.
      * They cannot safely keep reading it after the switch. Shared send FX
@@ -197,15 +220,24 @@ void preset(int track, int id)
     t->last_pitch = -1.0f;
     memset(t->dist_st, 0, sizeof t->dist_st);
     memset(t->filt_st, 0, sizeof t->filt_st);
-    if (!reference) {
+    if (recipe) {
+        jacquard_patch(&t->patch, recipe);
+        for (int j = 0; j < JACQUARD_MAX_ROUTES; ++j) {
+            const jacquard_route *r = &recipe->routes[j];
+            if (r->id) mod_set(track, r->id, r->source);
+        }
+        sm_set(&t->send_cho, (float)recipe->chorus / 127.0f);
+        sm_set(&t->send_dly, (float)recipe->delay / 127.0f);
+        sm_set(&t->send_rev, (float)recipe->reverb / 127.0f);
+    } else if (reference) {
+        reference_patch(&t->patch);
+        sm_jump(&t->send_cho, 0.0f);
+        sm_jump(&t->send_dly, 0.0f);
+        sm_jump(&t->send_rev, 0.0f);
+    } else {
         preset_apply(&sound, track, id);
         return;
     }
-
-    reference_patch(&t->patch);
-    sm_jump(&t->send_cho, 0.0f);
-    sm_jump(&t->send_dly, 0.0f);
-    sm_jump(&t->send_rev, 0.0f);
     t->mono_n = 0;
     t->mono_cur = -1;
     memset(t->mono_note, 0, sizeof t->mono_note);
@@ -219,24 +251,43 @@ void preset(int track, int id)
 
 void param(int track, int id, int value)
 {
-    if (!initialized || (unsigned)track >= DRUM_TRACK) return;
+    if (!initialized || (unsigned)track >= SEQ_NTRK || is_kit(track)) return;
     gb_patch *p = &sound.trk[track].patch;
     gb_pd d = control_range(p->engine, id);
-    if (d.min < d.max && value >= d.min && value <= d.max) gb_patch_set(p, id, value);
+    if (d.min >= d.max || value < d.min || value > d.max) return;
+    if (p->engine == ENG_JACQUARD && id >= 1 && id <= 5) mod_set(track, id, (Modulation){0});
+    gb_patch_set(p, id, value);
+}
+
+int modulate(int track, int id, int kind, float low, float high, float period,
+             float attack, float decay, float sustain, float release, int loop)
+{
+    if (!initialized || (unsigned)track >= SEQ_NTRK || sound.trk[track].patch.engine != ENG_JACQUARD ||
+        id < 1 || id > 5 || (unsigned)kind > MOD_ENV ||
+        !(low >= 0 && low <= 127 && high >= 0 && high <= 127)) return 0;
+    if (kind == MOD_ENV) {
+        if (!(attack >= 0 && attack <= 10 && decay >= 0 && decay <= 10 &&
+              sustain >= 0 && sustain <= 1 && release >= 0 && release <= 10 &&
+              (unsigned)loop <= 1)) return 0;
+    } else if (kind && !(gb_absf(period) >= 0.01f && gb_absf(period) <= 32.0f)) return 0;
+    mod_set(track, id, (Modulation){kind, low, high, period, attack, decay, sustain, release, loop});
+    return 1;
 }
 
 void note(int track, int midi, int velocity)
 {
-    if (!initialized || (unsigned)track >= DRUM_TRACK || (unsigned)midi > 127 || (unsigned)velocity > 127) return;
+    if (!initialized || (unsigned)track >= SEQ_NTRK || is_kit(track) ||
+        (unsigned)midi > 127 || (unsigned)velocity > 127) return;
     gb_owner owner = GB_OWNER(OWN_KEY, track);
     if (velocity) snd_note_on(&sound, owner, track, midi, (float)velocity / 127.0f);
     else snd_note_off(&sound, owner, track, midi);
 }
 
-void hit(int lane, int velocity)
+void hit(int track, int lane, int velocity)
 {
-    if (!initialized || (unsigned)lane >= 16 || velocity < 1 || velocity > 127) return;
-    snd_note_on(&sound, GB_OWNER(OWN_KEY, DRUM_TRACK), DRUM_TRACK, lane, (float)velocity / 127.0f);
+    if (!initialized || (unsigned)track >= SEQ_NTRK || !is_kit(track) ||
+        (unsigned)lane >= 16 || velocity < 1 || velocity > 127) return;
+    snd_note_on(&sound, GB_OWNER(OWN_KEY, track), track, lane, (float)velocity / 127.0f);
 }
 
 void panic(void)

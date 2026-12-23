@@ -43,7 +43,9 @@ void preset_apply(gb_sound *s, int trk, int i)
     if (i < 0 || i >= gb_npresets || trk < 0 || trk >= GB_NTRACK) return;
     const gb_preset *x = &gb_presets[i];
     gb_track *k = &s->trk[trk];
+#ifndef SLOOP_BROWSER
     if ((k->patch.engine == ENG_DRUM) != (x->engine == ENG_DRUM)) return;   /* the drum track stays drums */
+#endif
     gb_patch *p = &k->patch;
     gb_patch_default(p, x->engine);
     for (int e = 0; e < 8; e++) gb_patch_set(p, SP_E0 + e, x->e[e]);

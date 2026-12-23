@@ -29,6 +29,9 @@ assert.equal(x.memory.buffer.byteLength, 1048576);
 assert.throws(() => x.memory.grow(1), RangeError);
 assert.equal(x.rate(), 44100);
 assert.equal(x.frames(), 64);
+assert.equal(x.hit.length, 3);
+assert.equal(x.modulate.length, 11);
+assert.equal(x.sends.length, 4);
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = fs.openSync(process.argv[3], 'w');
 const meter = Buffer.alloc(4);
@@ -47,10 +50,12 @@ for (const [label, events] of cases) {
       const [track, steps, div, bytes, expected, count = bytes.length / 8] = args;
       new Uint8Array(x.memory.buffer, x.pattern_buffer(), 1024).set(bytes);
       assert.equal(x.pattern(track, steps, div, count), expected, label);
+    } else if (cmd === 'modulate' || cmd === 'sends') {
+      assert.equal(x[cmd](...args.slice(0, -1)), args.at(-1), label);
     } else if (cmd === 'position') {
       assert.equal(x.position(args[0]), args[1], label);
     } else if (cmd === 'voices') {
-      assert.equal(x.voices(), args[0], `${label}: voices at positions ${[0, 1, 2, 3, 4].map(x.position)}`);
+      assert.equal(x.voices(), args[0], `${label}: voices at positions ${Array.from({length: 8}, (_, t) => x.position(t))}`);
     } else if (cmd === 'limiter') {
       assert(x.limiter() >= args[0] && x.limiter() <= args[1], label);
     } else {
@@ -62,13 +67,14 @@ fs.closeSync(out);
 '''
 
 
-def cases(synths, kits):
+def cases(synths, kits, jacquard):
     analog = next(id for id, engine, _ in synths if engine == 'ANALOG')
     digital = next(id for id, engine, _ in synths if engine == 'DIGITAL')
     reference = next(id for id, engine, name in synths if (engine, name) == ('ANALOG', 'INIT'))
     acid = next(id for id, engine, name in synths if (engine, name) == ('ANALOG', 'ACID 303'))
     first_kit = kits[0][0]
     yield 'init', [('limiter', 1, 1), ('init',), ('init',), ('voices', 0), ('limiter', 1, 1)]
+    yield from eight_track_cases(reference, first_kit, kits[1][0])
     yield from gain_cases(reference)
     for id, engine, name in synths:
         key = 36 if name == 'GM KIT' else 60
@@ -78,14 +84,14 @@ def cases(synths, kits):
     for id, _, name in kits:
         for lane in range(16):
             yield f'{name} lane {lane}', [
-                ('panic',), ('preset', 4, id), ('hit', lane, 110), ('render', 32)]
+                ('panic',), ('preset', 7, id), ('hit', 7, lane, 110), ('render', 32)]
     yield 'switch one track; keep other notes', [
         ('panic',), ('preset', 0, analog), ('preset', 1, analog),
         ('param', 1, 0, 2), ('param', 1, 8, 0), ('param', 1, 15, -12),
         ('note', 0, 55, 100), ('note', 1, 62, 100), ('voices', 2),
-        ('preset', -1, analog), ('preset', 0, first_kit), ('preset', 4, analog),
+        ('preset', -1, analog), ('preset', 8, analog),
         ('preset', 0, -1), ('param', 1, 0, 2147483647), ('param', 1, -1, 0),
-        ('note', 4, 36, 127), ('hit', 16, 127), ('hit', 0, 0), ('note', 1, 62, -1),
+        ('note', 7, 36, 127), ('hit', 7, 16, 127), ('hit', 7, 0, 0), ('note', 1, 62, -1),
         ('init',), ('voices', 2), ('render', 16),
         ('preset', 0, digital), ('voices', 1), ('note', 0, 55, 0), ('render', 16),
         ('note', 1, 62, 0), ('panic',), ('voices', 0)]
@@ -93,17 +99,105 @@ def cases(synths, kits):
     yield 'INIT replaces a sounding mono patch', [
         ('preset', 2, acid), ('note', 2, 48, 127), ('note', 2, 50, 127), ('voices', 1),
         ('render', 32), ('preset', 2, reference), ('voices', 0),
-        ('note', 2, 50, 0), ('voices', 0), ('preset', 4, reference),
+        ('note', 2, 50, 0), ('voices', 0),
         ('note', 2, 60, 127), ('note', 2, 64, 127), ('voices', 2), ('render', 32), ('panic',)]
     yield 'MIDI note-off releases the voice', [
         ('preset', 3, analog), ('param', 3, 11, 0), ('note', 3, 60, 95),
         ('voices', 1), ('render', 16), ('note', 3, 60, 0), ('render', 8), ('voices', 0)]
     yield from sequence_cases(reference, acid, first_kit)
+    yield from jacquard_cases(jacquard)
+    # Fill the pool with modulated voices, then steal one from another slot.
+    # Change patches 64 frames into the 96-frame fade: no tail should continue
+    # reading a replacement patch, and the new note on slot 5 must survive.
+    yield 'steal a Jacquard voice and switch patches during the fade', [
+        ('panic',), ('preset', 5, reference),
+        *(('preset', t, jacquard[0][0]) for t in range(4)),
+        *(('mixer', t, 0.05, 0, 0) for t in range(4)),
+        *(('note', t, n + t, 90) for t in range(4) for n in range(40, 48)),
+        ('render', 64), ('voices', 32), ('note', 5, 63, 110), ('voices', 32), ('render', 1),
+        *(('preset', t, reference) for t in range(4)),
+        ('voices', 1), ('render', 16), ('voices', 1), ('panic',)]
+
+
+def jacquard_cases(patches):
+    # Long enough to hear the slow attacks and note-on and note-off modulation.
+    for id, _, name in patches:
+        yield f'JACQUARD/{name}', [
+            ('panic',), ('preset', 7, id), ('note', 7, 60, 100),
+            ('render', 896), ('note', 7, 60, 0), ('render', 288)]
+
+    base = patches[0][0]
+    route = (1, 1, 12, 104, 0.25, 0, 0, 0, 0, 0)
+    yield 'Jacquard modulate ABI and sequenced restart', [
+        ('panic',), ('preset', 7, base),
+        ('sends', 8, 20, 30, 80, 0), ('sends', 7, -1, 30, 80, 0), ('sends', 7, 20, 30, 80, 1),
+        ('modulate', -1, *route, 0), ('modulate', 8, *route, 0),
+        ('modulate', 7, 0, *route[1:], 0), ('modulate', 7, 6, *route[1:], 0),
+        ('modulate', 7, 1, 99, *route[2:], 0), ('modulate', 7, *route, 1),
+        load(7, 4, 2, (0, 96, 60, 100, 0)), ('transport', 1), ('render', 96),
+        ('transport', 1), ('render', 96),
+        ('modulate', 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), ('render', 64),
+        ('preset', 7, base), ('transport', 1), ('render', 96), ('panic',), load(7, 16, 2)]
 
 
 def load(track, steps, division, *events, valid=1, count=None):
     packed = b''.join(struct.pack('<HHBBBB', *event, 1) for event in events)
     return ('pattern', track, steps, division, list(packed), valid, len(events) if count is None else count)
+
+
+def eight_track_cases(reference, kit, other_kit):
+    yield 'boot: seven synths, kit on eighth track', [
+        *(('note', t, 60, 100) for t in range(7)),
+        ('note', 7, 60, 100), ('hit', 6, 0, 100), ('hit', 8, 0, 100), ('voices', 7),
+        load(6, 16, 2, (0, 96, 127, 100, 0)), load(7, 16, 2, (0, 96, 16, 100, 0), valid=0),
+        ('hit', 7, 0, 100), ('voices', 8), ('render', 4), ('panic',)]
+
+    yield 'eight simultaneous sequenced tracks with independent divisions and lengths', [
+        ('tempo', 240),
+        *(('preset', t, reference) for t in range(7)),
+        *(load(t, t + 2, t % 3, (0, 12288, 55 + t, 100, 0)) for t in range(7)),
+        ('preset', 7, kit), load(7, 2, 0, (0, 12288, 0, 100, 0)),
+        load(8, 16, 2, valid=0), ('transport', 1), ('position', 8, -1),
+        ('render', 1), ('voices', 8), ('render', 53),
+        *(('position', t, step) for t, step in enumerate([0, 1, 1, 2, 1, 1, 2, 0])),
+        ('panic',), *(load(t, 16, 2) for t in range(8))]
+
+    # Track 6's synth event fits in the kit's lane range; it must still be
+    # removed. Track 7's kit event would be legal MIDI and must also disappear.
+    yield 'two independent kits; conversions keep phase and discard both event kinds', [
+        ('preset', 6, reference), ('preset', 7, kit),
+        load(6, 3, 0, (0, 12288, 0, 100, 0)), load(7, 4, 2, (0, 12288, 0, 100, 0)),
+        load(5, 5, 2, (0, 12288, 60, 100, 0)), ('transport', 1), ('render', 1), ('voices', 3),
+        ('render', 23), ('position', 6, 1), ('position', 7, 0),
+        ('preset', 6, kit), ('position', 6, 1), ('voices', 2),
+        load(6, 3, 0, (0, 96, 60, 100, 0), valid=0), ('note', 6, 0, 100),
+        ('hit', 6, 0, 100), ('hit', 7, 0, 100), ('voices', 4), ('render', 1),
+        ('preset', 7, other_kit), ('voices', 2),
+        ('preset', 6, kit), ('voices', 1),  # drop the live hit before checking retriggers
+        ('transport', 1), ('render', 1), ('voices', 2),  # only tracks 5 and 7 retrigger
+        ('render', 45), ('position', 6, 2), ('position', 7, 1),
+        ('preset', 7, reference), ('position', 7, 1),
+        ('hit', 7, 0, 100), ('voices', 1), ('note', 7, 60, 100), ('voices', 2),
+        ('transport', 1), ('preset', 7, reference), ('render', 1), ('voices', 1),
+        ('render', 130), ('position', 6, 0), ('position', 7, 3),
+        ('panic',), load(5, 16, 2), load(6, 16, 2), load(7, 16, 2),
+        ('preset', 6, reference), ('preset', 7, kit), ('tempo', 120)]
+
+    yield 'kit choke groups are local to their track', [
+        ('preset', 6, kit), ('preset', 7, kit), ('hit', 6, 5, 100), ('hit', 7, 5, 100),
+        ('voices', 2), ('render', 1), ('hit', 6, 4, 100), ('voices', 2),
+        ('preset', 6, reference), ('voices', 1), ('render', 4), ('panic',)]
+
+    yield 'converted eighth track retains mute and pan', [
+        ('mixer', 7, 0.45, 1, 1), ('preset', 7, reference),
+        load(7, 4, 2, (0, 96, 60, 100, 0)), ('transport', 1), ('render', 100), ('voices', 0),
+        ('transport', 0), ('note', 7, 60, 120), ('render', 16),
+        ('panic',), ('mixer', 7, 0, 0, 0), ('render', 400)]
+
+    yield 'converted eighth track retains zero level', [
+        ('preset', 7, kit), load(7, 4, 2, (0, 96, 0, 100, 0)),
+        ('transport', 1), ('render', 4), ('voices', 1),
+        ('panic',), ('mixer', 7, 0.7, 0, 0), load(7, 16, 2)]
 
 
 def sequence_cases(reference, acid, kit):
@@ -177,7 +271,7 @@ def gain_cases(reference):
         ('mix_gain', 2), ('mix_gain', 'NaN'), ('mix_gain', 'Infinity'), ('mix_gain', 3),
         ('master', 1), ('master', -1), ('master', 2), ('master', '-Infinity'), ('master', 'NaN'),
         *(('preset', track, reference) for track in range(4)), *notes,
-        ('render', 32), ('limiter', 0, 0.99), ('master', 0), ('render', 1)]
+        ('voices', 32), ('render', 32), ('limiter', 0, 0.99), ('master', 0), ('render', 1)]
     yield 'master settles to silence', [('render', 400)]  # peaks during the ramp
     yield 'master muted', [('render', 4)]
     yield 'restore default gains', [
@@ -187,17 +281,17 @@ def gain_cases(reference):
 def preset_cases(tmp):
     enum = tmp / 'test_presets'
     build_native(enum, ROOT / 'app/engdesc.c', BROWSER / 'test_presets.c')
-    synths, kits = [], []
+    synths, kits, jacquard = [], [], []
+    by_kind = {'DRUM': kits, 'JACQUARD': jacquard}
     for line in run(enum, capture_output=True, text=True).stdout.splitlines():
         id, engine, name = line.split('\t', 2)
-        (kits if engine == 'DRUM' else synths).append((int(id), engine, name))
+        by_kind.get(engine, synths).append((int(id), engine, name))
     assert len(synths) == 158 and len(kits) == 37
     assert len({engine for _, engine, _ in synths}) == 13
     assert {id for id, _, _ in synths + kits} == set(range(195))
     assert (194, 'ANALOG', 'INIT') in synths
-    suite = list(cases(synths, kits))
-    assert len(suite) == 767
-    return suite
+    assert [id for id, _, _ in jacquard] == list(range(195, 209))
+    return list(cases(synths, kits, jacquard))
 
 
 def main():
@@ -215,6 +309,10 @@ def main():
         native.pattern_buffer.restype = C.POINTER(C.c_uint8 * 1024)
         native.mixer.argtypes = [C.c_int, C.c_float, C.c_float, C.c_int]
         native.mixer.restype = None
+        native.hit.argtypes = [C.c_int, C.c_int, C.c_int]
+        native.hit.restype = None
+        native.modulate.argtypes = [C.c_int] * 3 + [C.c_float] * 7 + [C.c_int]
+        native.modulate.restype = C.c_int
         for setter in (native.master, native.mix_gain):
             setter.argtypes = [C.c_float]
             setter.restype = None
@@ -244,11 +342,15 @@ def main():
                             channel_peaks = tuple(max(map(abs, b[c::2])) for c in range(2))
                             if label == 'hard pan and track level' and args[0] == 32:
                                 assert channel_peaks[0] > 128 and channel_peaks[1] * 100 < channel_peaks[0], channel_peaks
+                            if label == 'converted eighth track retains mute and pan' and args[0] == 16:
+                                assert channel_peaks[1] > 128 and channel_peaks[0] * 100 < channel_peaks[1], channel_peaks
                             error = max(error, max(abs(x - y) for x, y in zip(a, b)))
                     elif cmd == 'pattern':
                         track, steps, div, data, expected, count = args
                         native.pattern_buffer().contents[:len(data)] = data
                         assert native.pattern(track, steps, div, count) == expected, label
+                    elif cmd in ('modulate', 'sends'):
+                        assert getattr(native, cmd)(*args[:-1]) == args[-1], label
                     elif cmd == 'position':
                         assert native.position(args[0]) == args[1], label
                     elif cmd == 'voices':
@@ -261,7 +363,7 @@ def main():
                         getattr(native, cmd)(*args)
                 if label in ('panic silence', 'master muted'):
                     assert peak == error == 0, (label, peak, error)
-                elif label == 'track level zero':
+                elif label in ('track level zero', 'converted eighth track retains zero level'):
                     assert peak <= 8, (label, peak)  # master DC blocker can leave a short residual
                 elif label != 'init':
                     assert peak > 128, (label, 'silent', peak)

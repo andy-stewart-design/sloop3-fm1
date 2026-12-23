@@ -197,7 +197,11 @@ typedef struct {
 extern const gb_engine *const gb_engines[];
 extern const int gb_nengines;
 extern uint32_t gb_blocks;                          /* blocks rendered (sound.c): the engines' own slots age by it */
-enum { ENG_VA, ENG_DRUM, ENG_FM, ENG_LOFI, ENG_PD, ENG_WHEEL, ENG_NOISE, ENG_VOICE, ENG_TRIO, ENG_PHYS, ENG_FM6, ENG_SAMPLE, ENG_GRAIN, ENG_SLICE, ENG_N };
+enum { ENG_VA, ENG_DRUM, ENG_FM, ENG_LOFI, ENG_PD, ENG_WHEEL, ENG_NOISE, ENG_VOICE, ENG_TRIO, ENG_PHYS, ENG_FM6, ENG_SAMPLE, ENG_GRAIN, ENG_SLICE,
+#ifdef SLOOP_BROWSER
+       ENG_JACQUARD,
+#endif
+       ENG_N };
 #define ENG_ANALOG ENG_VA
 #define ENG_DIGITAL ENG_FM
 #define ENG_PHASE ENG_PD

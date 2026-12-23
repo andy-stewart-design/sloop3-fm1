@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * The sequencer (seq.c): 5 tracks (SLOOP 3's; a project file keeps room for 8), 16 patterns each of 1 to 128 steps, events kept to the tick (96 ticks a step:
+ * The sequencer (seq.c): 5 tracks on hardware, 8 in the browser port; patterns of 1 to 128 steps,
+ * events kept to the tick (96 ticks a step:
  * 1/384 of a whole note), so a live take keeps its timing exactly; the grid pull (quantize) is applied when
  * playing, not written: 0 % plays it as played, 100 % on the grid, and it can be changed afterwards.
  *   - each track loops on its own length (polymeter);
@@ -18,7 +19,11 @@
 #pragma once
 #include <stdint.h>
 
+#ifdef SLOOP_BROWSER
+#define SEQ_NTRK 8
+#else
 #define SEQ_NTRK 5                       /* (RAM: each track is 18 KB of patterns) */
+#endif
 #define SEQ_NPAT 8                       /* SAVE + key 1-8 (3.0B9.1: 12 -> 8, the room for SLOOP's sounds; a file may hold 16:
                                             the others passed over) */
 #define SEQ_MAXSTEPS 128
