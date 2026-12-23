@@ -1,0 +1,252 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "adapter.h"
+#include "controls.h"
+#include "reference.h"
+#include "app/presets.h"
+#include "engine/sample.h"
+#include "seq/seq.h"
+#include "sample_bank.inc"
+
+_Static_assert(GB_BLOCK == 64, "the adapter ABI renders 64 frames");
+_Static_assert(SP_ATK == 8 && SP_DEC == 9 && SP_SUS == 10 && SP_REL == 11 && SP_TRIM == 15,
+               "the adapter ABI uses firmware parameter IDs");
+
+enum { DRUM_TRACK = 4, RECORD_BYTES = 8 };
+_Static_assert(SEQ_NTRK == DRUM_TRACK + 1 && GB_NTRACK >= SEQ_NTRK, "track layout");
+static gb_sound sound;
+static seq_t sequencer;
+static uint8_t records[SEQ_PATEV * RECORD_BYTES];
+static int16_t fx_mem[GB_FX_MEM], punch_mem[GB_PUNCH_MEM];
+static int32_t output[2 * GB_BLOCK];
+static int initialized, rendering;
+
+static void sequence_on(seq_t *s, int track, int midi, int velocity)
+{
+    (void)s;
+    snd_note_on(&sound, GB_OWNER(OWN_SEQ, track), track, midi, (float)velocity / 127.0f);
+}
+
+static void sequence_off(seq_t *s, int track, int midi)
+{
+    (void)s;
+    snd_note_off(&sound, GB_OWNER(OWN_SEQ, track), track, midi);
+}
+
+/* Use note-off rather than owner-off so mono sounds can return to held live keys. */
+static void release_track(int track)
+{
+    seq_track *t = &sequencer.t[track];
+    for (size_t i = 0; i < sizeof t->sounding / sizeof *t->sounding; ++i)
+        if (t->sounding[i].on) sequence_off(&sequencer, track, t->sounding[i].note);
+    memset(t->sounding, 0, sizeof t->sounding);
+}
+
+void init(void)
+{
+    if (initialized) return;
+    snd_init(&sound, fx_mem, punch_mem);
+    smp_bank_set(sample_bank);
+    sound.beat = GB_SR * 0.5f;
+    sound.grid = -1.0f;
+    seq_init(&sequencer, GB_SR, 120.0f, NULL);  /* No history; quant defaults to 0. */
+    sequencer.note_on = sequence_on;
+    sequencer.note_off = sequence_off;
+    gb_patch_default(&sound.trk[DRUM_TRACK].patch, ENG_DRUM);
+    initialized = 1;
+}
+
+int rate(void) { return (int)GB_SR; }
+int frames(void) { return GB_BLOCK; }
+const int32_t *render(void)
+{
+    if (initialized) {
+        rendering = 1;
+        if (sequencer.playing) {
+            uint64_t bar = (uint64_t)SEQ_BAR << 16;
+            sound.bar = (uint32_t)(sequencer.pos / bar);
+            sound.grid = (float)(sequencer.pos % bar) * (sound.beat / (65536.0f * 4 * SEQ_TPS));
+            seq_advance(&sequencer, GB_BLOCK);
+        }
+        snd_render(&sound, output);
+    }
+    return output;
+}
+
+void tempo(int bpm)
+{
+    if (!initialized) return;
+    bpm = gb_clampi(bpm, 40, 240);
+    seq_set_bpm(&sequencer, (float)bpm);
+    sound.beat = (60.0f * GB_SR) / (float)bpm;
+}
+
+void transport(int on)
+{
+    if (!initialized) return;
+    seq_play(&sequencer, on != 0);
+    sound.playing = (uint8_t)sequencer.playing;
+    sound.bar = 0;
+    sound.grid = on ? 0.0f : -1.0f;
+}
+
+void fill(int on)
+{
+    if (initialized) seq_fill(&sequencer, on);
+}
+
+int position(int track)
+{
+    return sequencer.playing && (unsigned)track < SEQ_NTRK ? (int)seq_step_of(&sequencer, track) : -1;
+}
+
+void mixer(int track, float level, float pan, int mute)
+{
+    if (!initialized || (unsigned)track >= SEQ_NTRK ||
+        !(level >= 0.0f && level <= 1.0f && pan >= -1.0f && pan <= 1.0f)) return;
+    gb_track *t = &sound.trk[track];
+    if (rendering) {
+        sm_set(&t->level, level);
+        sm_set(&t->pan, (pan + 1.0f) * 0.5f);
+    } else {
+        sm_jump(&t->level, level);
+        sm_jump(&t->pan, (pan + 1.0f) * 0.5f);
+    }
+    if (mute && !sequencer.t[track].mute) release_track(track);
+    seq_mute(&sequencer, track, mute);
+}
+
+uint8_t *pattern_buffer(void) { return records; }
+
+static int le16(const uint8_t *p) { return p[0] | p[1] << 8; }
+
+static int valid_condition(int c)
+{
+    int cycle = (c >> 3) & 7;
+    return c <= SEQ_NOFILL || (c > SEQ_CHANCE && c <= SEQ_CHANCE + 9) ||
+           ((c & 0xc0) == SEQ_CYCLE && cycle >= 2 && (c & 7) < cycle);
+}
+
+int pattern(int track, int steps, int division, int count)
+{
+    if (!initialized || (unsigned)track >= SEQ_NTRK || steps < 1 || steps > SEQ_MAXSTEPS ||
+        (unsigned)division >= SEQ_NDIV || (unsigned)count > SEQ_PATEV) return 0;
+
+    /* Match the loader's stable tick order so we can retain the exact lengths
+     * (the hardware editor clamps to [12, loop length]). Validate before editing. */
+    uint8_t order[SEQ_PATEV];
+    for (int i = 0; i < count; ++i) {
+        const uint8_t *r = records + i * RECORD_BYTES;
+        int tick = le16(r), len = le16(r + 2);
+        if (tick >= steps * SEQ_TPS || len < 1 || len > SEQ_MAXSTEPS * SEQ_TPS ||
+            r[4] > (track == DRUM_TRACK ? 15 : 127) || r[5] < 1 || r[5] > 127 ||
+            !valid_condition(r[6]) || r[7] != 1) return 0;
+        int j = i;
+        while (j > 0 && le16(records + order[j - 1] * RECORD_BYTES) > tick) { order[j] = order[j - 1]; --j; }
+        order[j] = (uint8_t)i;
+    }
+
+    seq_track *t = &sequencer.t[track];
+    seq_pat *p = &t->pat[0];
+    int same = p->steps == steps && p->n == count;
+    for (int i = 0; same && i < count; ++i) {
+        const uint8_t *r = records + order[i] * RECORD_BYTES;
+        const seq_ev *e = &p->ev[i];
+        same = e->tick == le16(r) && e->len == le16(r + 2) && e->note == r[4] &&
+               e->vel == r[5] && e->cond == r[6];
+    }
+    if (!same) {
+        release_track(track);
+        seq_pat_put2(&sequencer, track, 0, 0, steps, records, count, RECORD_BYTES);
+        for (int i = 0; i < count; ++i) p->ev[i].len = (uint16_t)le16(records + order[i] * RECORD_BYTES + 2);
+    }
+    if (t->div != division) seq_set_div(&sequencer, track, division);
+    return 1;
+}
+
+void master(float value)
+{
+    if (!initialized || !(value >= 0.0f && value <= 1.0f)) return;
+    /* Don't fade from the engine default if the browser starts muted. */
+    if (rendering) sm_set(&sound.master, value);
+    else sm_jump(&sound.master, value);
+}
+
+void mix_gain(float value)
+{
+    if (initialized && value >= 1.0f && value <= 2.0f) sound.mix_gain = value;
+}
+
+float limiter(void) { return initialized ? sound.lim_gain : 1.0f; }
+
+void preset(int track, int id)
+{
+    if (!initialized || (unsigned)track > DRUM_TRACK || (unsigned)id > (unsigned)gb_npresets) return;
+    int reference = id == gb_npresets;
+    int engine = reference ? ENG_VA : gb_presets[id].engine;
+    if ((engine == ENG_DRUM) != (track == DRUM_TRACK)) return;
+
+    memset(sequencer.t[track].sounding, 0, sizeof sequencer.t[track].sounding);
+
+    /* Drop this track's voices and stolen tails before replacing their patch.
+     * They cannot safely keep reading it after the switch. Shared send FX
+     * keep decaying so the other tracks' returns are not interrupted. */
+    for (int i = 0; i < GB_NVOICE + GB_NTAIL; ++i)
+        if (sound.v[i].track == track) sound.v[i].state = V_FREE;
+    gb_track *t = &sound.trk[track];
+    t->fx_tail = 0;
+    t->last_pitch = -1.0f;
+    memset(t->dist_st, 0, sizeof t->dist_st);
+    memset(t->filt_st, 0, sizeof t->filt_st);
+    if (!reference) {
+        preset_apply(&sound, track, id);
+        return;
+    }
+
+    reference_patch(&t->patch);
+    sm_jump(&t->send_cho, 0.0f);
+    sm_jump(&t->send_dly, 0.0f);
+    sm_jump(&t->send_rev, 0.0f);
+    t->mono_n = 0;
+    t->mono_cur = -1;
+    memset(t->mono_note, 0, sizeof t->mono_note);
+    memset(t->mono_own, 0, sizeof t->mono_own);
+    memset(t->mono_vel, 0, sizeof t->mono_vel);
+    t->lfo_ph = 0;
+    t->lfo = t->lfo_rnd = t->bend = 0.0f;
+    t->lfo_fade = 1.0f;
+    t->slide = 0;
+}
+
+void param(int track, int id, int value)
+{
+    if (!initialized || (unsigned)track >= DRUM_TRACK) return;
+    gb_patch *p = &sound.trk[track].patch;
+    gb_pd d = control_range(p->engine, id);
+    if (d.min < d.max && value >= d.min && value <= d.max) gb_patch_set(p, id, value);
+}
+
+void note(int track, int midi, int velocity)
+{
+    if (!initialized || (unsigned)track >= DRUM_TRACK || (unsigned)midi > 127 || (unsigned)velocity > 127) return;
+    gb_owner owner = GB_OWNER(OWN_KEY, track);
+    if (velocity) snd_note_on(&sound, owner, track, midi, (float)velocity / 127.0f);
+    else snd_note_off(&sound, owner, track, midi);
+}
+
+void hit(int lane, int velocity)
+{
+    if (!initialized || (unsigned)lane >= 16 || velocity < 1 || velocity > 127) return;
+    snd_note_on(&sound, GB_OWNER(OWN_KEY, DRUM_TRACK), DRUM_TRACK, lane, (float)velocity / 127.0f);
+}
+
+void panic(void)
+{
+    if (!initialized) return;
+    transport(0);
+    snd_kill(&sound);
+    for (int i = GB_NVOICE; i < GB_NVOICE + GB_NTAIL; ++i) sound.v[i].state = V_FREE;
+    sound.panic_quiet = 0;
+    snd_panic(&sound);
+}
+
+int voices(void) { return snd_voices(&sound); }
