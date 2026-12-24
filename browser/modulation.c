@@ -4,31 +4,49 @@
 #include <math.h>
 
 static Modulation routes[GB_NTRACK][5];
-static double bars;
-static uint64_t frames;
+static ModTime continuous, transport_time;
 
 void mod_reset(int track) { memset(routes[track], 0, sizeof routes[track]); }
 
 void mod_set(int track, int id, Modulation source)
 {
+    if (source.mode == MOD_AUTO)
+        source.mode = source.period > 0 ? MOD_TRANSPORT : MOD_FREE;
     routes[track][id - 1] = source;
 }
 
-void mod_play(void) { bars = 0; }
+void mod_play(void) { transport_time = (ModTime){0}; }
+
+void mod_start(ModVoice *voice)
+{
+    // A stolen voice carries its own origin into the fade tail.
+    *voice = (ModVoice){ .start = continuous };
+}
 
 void mod_clock(double played_bars, float bpm)
 {
-    // Lock to the actual sequencer (including fixed-point clock rounding).
-    // Continue the pulse while stopped so live key auditions still move.
-    if (played_bars >= 0) bars = played_bars;
-    else bars += GB_BLOCK * (double)bpm / (240.0 * GB_SR);
-    frames += GB_BLOCK;
+    // Both clocks advance by the same musical interval. While running,
+    // follow the native grid, including its fixed-point tempo rounding.
+    // While stopped, keep live keys moving at the current tempo.
+    double delta = played_bars >= 0 ? played_bars - transport_time.bars
+                                   : GB_BLOCK * (double)bpm / (240.0 * GB_SR);
+    continuous.bars += delta;
+    transport_time.bars = played_bars >= 0 ? played_bars : transport_time.bars + delta;
+    continuous.frames += GB_BLOCK;
+    transport_time.frames += GB_BLOCK;
 }
 
-static float wave(const Modulation *m)
+static float wave(const Modulation *m, const ModVoice *voice)
 {
-    // Equal clocks are phase-coherent, even on different notes or tracks.
-    double t = m->period > 0 ? bars / m->period : frames * -(double)m->period / GB_SR;
+    // Route edits don't own clocks. Only a voice start resets note time.
+    ModTime elapsed = m->mode == MOD_TRANSPORT ? transport_time : continuous;
+    if (m->mode == MOD_NOTE) {
+        elapsed.frames -= voice->start.frames;
+        elapsed.bars -= voice->start.bars;
+    }
+    double cycles = m->period > 0 ? elapsed.bars / m->period
+                                  : elapsed.frames * -(double)m->period / GB_SR;
+    double t = cycles + m->phase;
     float phase = (float)(t - floor(t));
     switch (m->kind) {
     case MOD_SINE: return 0.5f + 0.5f * gb_sin_turn(phase);
@@ -71,7 +89,7 @@ void mod_values(ModVoice *v, int track, const float base[6], float values[6], in
             } else {
                 x = release(v->release_value[i], v->released * GB_ISR, m->release);
             }
-        } else x = wave(m);
+        } else x = wave(m, v);
         values[i + 1] = m->low + x * (m->high - m->low);
     }
     if (gate) v->age += count;

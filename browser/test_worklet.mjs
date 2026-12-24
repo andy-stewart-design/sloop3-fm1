@@ -325,6 +325,79 @@ test("Jacquard modulation, filter and each send change PCM like direct WASM", ()
   );
 });
 
+test("Jacquard LFO forwards phase and mode and preserves the reversed factory saw", () => {
+  const track = 6;
+  const growl = 198;
+  function take(source) {
+    const { sloop, dsp, compare } = matchedInstrument();
+    sloop.send("preset", track, growl);
+    dsp.preset(track, growl);
+    if (source) {
+      sloop.send("lfo", track, 1, source);
+      assert.equal(dsp.lfo(track, 1, ...source), 1);
+    }
+    sloop.send("transport", true);
+    dsp.transport(1);
+    compare(503);
+    sloop.send("note", track, 60, 100);
+    dsp.note(track, 60, 100);
+    return compare(18013); // Cross several wraps at the factory rate.
+  }
+  const factory = take();
+  assert.ok(peak(factory[0]) > 0);
+  const reversed = [3, 123, 0, 0.0625, 0, 0];
+  assert.deepEqual(take(reversed), factory);
+  assert.deepEqual(take([3, 123, 0, 0.0625, 0, 1]), factory);
+  assert.notDeepEqual(take([3, 0, 123, 0.0625, 0, 0]), factory);
+  const noteSaw = take([3, 123, 0, -8, 3, 0]);
+  assert.notDeepEqual(take([3, 123, 0, -8, 3, 0.25]), noteSaw);
+  assert.notDeepEqual(take([3, 123, 0, -8, 2, 0]), noteSaw);
+});
+
+test("invalid Jacquard LFO commands leave the sounding route unchanged", () => {
+  const { sloop, dsp, compare } = matchedInstrument();
+  const track = 6;
+  const source = [1, 12, 110, -3, 3, 0.25];
+  const reject = (...args) =>
+    assert.throws(() => sloop.send("lfo", ...args), /Invalid Jacquard LFO/);
+  reject(track, 1, source); // Not yet a Jacquard track (native rejection).
+  sloop.send("preset", track, 195);
+  dsp.preset(track, 195);
+  sloop.send("lfo", track, 1, source);
+  assert.equal(dsp.lfo(track, 1, ...source), 1);
+  sloop.send("note", track, 60, 100);
+  dsp.note(track, 60, 100);
+  assert.ok(peak(compare(2941)[0]) > 0);
+
+  reject(track + 0.5, 1, source);
+  reject(track + 2 ** 32, 1, source);
+  reject(track, 1.5, source);
+  reject(track, 0, source);
+  reject(track, 6, source);
+  reject(track, 1, source, 0);
+  for (const invalid of [
+    undefined,
+    null,
+    new Float32Array(source),
+    source.slice(0, 5),
+    [...source, 0],
+    new Array(6),
+  ]) {
+    reject(track, 1, invalid);
+  }
+  for (const [field, invalid] of [
+    [0, [0, 5, 1.5, "1"]],
+    [1, [-1, 128, 0.5]],
+    [2, [-1, 128, 0.5]],
+    [3, [0, 0.0099, -0.0099, 32 + 1e-8, -33, Infinity, NaN, "-3"]],
+    [4, [-1, 4, 1.5]],
+    [5, [-0.01, 1 + 1e-8, Infinity, NaN, "0"]],
+  ]) {
+    for (const value of invalid) reject(track, 1, source.with(field, value));
+  }
+  compare(12553);
+});
+
 test("meters measure delivered stereo and reset loudness explicitly and on Play", () => {
   const sloop = instrument();
   sloop.send("preset", 0, 0);

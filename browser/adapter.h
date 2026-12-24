@@ -15,6 +15,9 @@ void preset(int track, int id);
 void param(int track, int id, int value);
 int modulate(int track, int id, int kind, float low, float high, float period,
              float attack, float decay, float sustain, float release, int loop);
+/* LFO waves 1..4 use a rising saw, unlike legacy modulate. Positive
+ * periods are bars; negative periods are -Hz. Modes in modulation.h. */
+int lfo(int track, int id, int wave, float from, float to, float period, int mode, float phase);
 void note(int track, int midi, int velocity);
 void hit(int track, int lane, int velocity);
 void panic(void);

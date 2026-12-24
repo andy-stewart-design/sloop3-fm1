@@ -32,8 +32,8 @@ typedef struct {
  * directly, at a representative velocity and MIDI 60 (no key tracking).
  * Mod envelope peaks are clamped to 127. Drift becomes a gentle triangle;
  * tape color is approximated with a touch of drive and chorus. */
-#define ENV(id, lo, hi, a, d, s, r, loop) { id, { MOD_ENV, lo, hi, 0, a, d, s, r, loop } }
-#define LFO(id, kind, lo, hi, period) { id, { kind, lo, hi, period, 0, 0, 0, 0, 0 } }
+#define ENV(id, lo, hi, a, d, s, r, loop) { id, { MOD_ENV, lo, hi, 0, a, d, s, r, loop, MOD_AUTO, 0 } }
+#define LFO(id, kind, lo, hi, period) { id, { kind, lo, hi, period, 0, 0, 0, 0, 0, MOD_AUTO, 0 } }
 static const jacquard_recipe jacquard_presets[JACQUARD_COUNT] = {
     {"JACQUARD", {0, 40, 0, 0, 80, 5, 2, 0}, {0, 74, 101, 54}, 0,
      .routes = {ENV(4, 80, 100, 0.001f, 0.18523f, 0.1575f, 0.0776f, 0)}},

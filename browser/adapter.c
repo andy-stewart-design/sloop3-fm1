@@ -259,18 +259,44 @@ void param(int track, int id, int value)
     gb_patch_set(p, id, value);
 }
 
+static int modulation_target(int track, int id)
+{
+    return initialized && (unsigned)track < SEQ_NTRK &&
+           sound.trk[track].patch.engine == ENG_JACQUARD && id >= 1 && id <= 5;
+}
+
+static int valid_period(float period)
+{
+    return gb_absf(period) >= 0.01f && gb_absf(period) <= 32.0f;
+}
+
+int lfo(int track, int id, int wave, float from, float to, float period, int mode, float phase)
+{
+    if (!modulation_target(track, id) || wave < MOD_SINE || wave > MOD_SQUARE ||
+        !valid_period(period) || (unsigned)mode > MOD_NOTE || !(phase >= 0 && phase <= 1) ||
+        !(from >= 0 && from <= 127 && to >= 0 && to <= 127) ||
+        from != (int)from || to != (int)to) return 0;
+
+    /* Use the original falling-saw arithmetic with swapped endpoints. This
+     * makes [from,to] rise and reproduces GROWL exactly for [123,0]. */
+    mod_set(track, id, (Modulation){
+        .kind = wave, .low = wave == MOD_SAW ? to : from, .high = wave == MOD_SAW ? from : to,
+        .period = period, .mode = mode, .phase = phase == 1 ? 0 : phase,
+    });
+    return 1;
+}
+
 int modulate(int track, int id, int kind, float low, float high, float period,
              float attack, float decay, float sustain, float release, int loop)
 {
-    if (!initialized || (unsigned)track >= SEQ_NTRK || sound.trk[track].patch.engine != ENG_JACQUARD ||
-        id < 1 || id > 5 || (unsigned)kind > MOD_ENV ||
+    if (!modulation_target(track, id) || (unsigned)kind > MOD_ENV ||
         !(low >= 0 && low <= 127 && high >= 0 && high <= 127)) return 0;
     if (kind == MOD_ENV) {
         if (!(attack >= 0 && attack <= 10 && decay >= 0 && decay <= 10 &&
               sustain >= 0 && sustain <= 1 && release >= 0 && release <= 10 &&
               (unsigned)loop <= 1)) return 0;
-    } else if (kind && !(gb_absf(period) >= 0.01f && gb_absf(period) <= 32.0f)) return 0;
-    mod_set(track, id, (Modulation){kind, low, high, period, attack, decay, sustain, release, loop});
+    } else if (kind && !valid_period(period)) return 0;
+    mod_set(track, id, (Modulation){kind, low, high, period, attack, decay, sustain, release, loop, MOD_AUTO, 0});
     return 1;
 }
 

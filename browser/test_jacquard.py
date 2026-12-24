@@ -22,7 +22,8 @@ from build import BROWSER, build_native, sample_include
 
 JACQUARD = 195
 INIT = 194
-SINE, SQUARE, ENVELOPE = 1, 4, 5
+SINE, TRIANGLE, SAW, SQUARE, ENVELOPE = range(1, 6)
+AUTO, TRANSPORT, FREE, NOTE = range(4)
 
 
 def regression(tmp):
@@ -39,6 +40,7 @@ def regression(tmp):
         x = C.CDLL(str(fresh))
         x.render.restype = C.POINTER(C.c_int32 * 128)
         x.modulate.argtypes = [C.c_int] * 3 + [C.c_float] * 7 + [C.c_int]
+        x.lfo.argtypes = [C.c_int] * 3 + [C.c_float] * 3 + [C.c_int, C.c_float]
         x.master.argtypes = [C.c_float]
         for setter in (x.init, x.preset, x.param, x.master, x.note, x.tempo, x.transport):
             setter.restype = None
@@ -77,6 +79,64 @@ def regression(tmp):
         edge = next((i for i, (a, b) in enumerate(zip(pcm, static)) if a != b), -1)
         assert abs(edge - expected) < 128, (name, edge, expected)
 
+    # Compare with direct knob writes, independently of the native LFO.
+    # Use a square wave so the expected value is exact at every block.
+    def clock_test(period, mode, preset=JACQUARD, retrigger=False):
+        actual, manual = rig(preset), rig(preset)
+        mono = preset != JACQUARD
+        source = (7, 1, SQUARE, 15, 95, period, mode, 0.25)
+        assert actual.lfo(*source) == 1
+        clock = mode or (TRANSPORT if period > 0 else FREE)
+        cycles, bpm = 0, 120
+        for block in range(800):
+            if block in (91, 507):
+                if clock == TRANSPORT:
+                    cycles = 0
+                for x in (actual, manual):
+                    x.transport(1)
+            if block == 292:
+                for x in (actual, manual):
+                    x.transport(0)
+            if block in (155, 385):
+                bpm = 191 if block == 155 else 83
+                for x in (actual, manual):
+                    x.tempo(bpm)
+            if block == 37 or (mono and block == 268):
+                if clock == NOTE and (block == 37 or retrigger):
+                    cycles = 0
+                for x in (actual, manual):
+                    x.note(7, 60 if block == 37 else 67, 100)
+            if block == 601:
+                for x in (actual, manual):
+                    x.note(7, 67 if mono else 60, 0)
+            if block in (122, 396, 630):
+                assert actual.lfo(*source) == 1
+            manual.param(7, 1, 95 if (cycles + 0.25) % 1 < 0.5 else 15)
+            assert render(actual, 1) == render(manual, 1), (period, mode, preset, block)
+            cycles += 64 / 44100 * (bpm / (240 * period) if period > 0 else -period)
+
+    for period in (0.125, -5):
+        for mode in (AUTO, TRANSPORT, FREE, NOTE):
+            clock_test(period, mode)
+    clock_test(-5, NOTE, 198, retrigger=True)  # GROWL: mono, reused voice
+    clock_test(-5, NOTE, 202)  # CHIP LEAD: pitch-only legato must not retrigger
+
+    # Check waveform orientation and phase at the note's first control block.
+    for wave, phase, expected in [(SINE, 0, 60), (SINE, 0.25, 100), (SQUARE, 0, 100),
+                                  (TRIANGLE, 0, 20), (TRIANGLE, 0.25, 60),
+                                  (SAW, 0, 20), (SAW, 0.25, 40), (SAW, 1, 20)]:
+        actual, manual = rig(), rig()
+        assert actual.lfo(7, 1, wave, 20, 100, -1, NOTE, phase)
+        manual.param(7, 1, expected)
+        for x in (actual, manual):
+            x.note(7, 60, 100)
+        a, b = render(actual, 1), render(manual, 1)
+        # gb_sin_turn approximates the peak as 1.00000346.
+        tolerance = 8 if wave == SINE else 0
+        assert max(map(abs, b)) > 128
+        error = max(abs(x - y) for x, y in zip(a, b))
+        assert error <= tolerance, (wave, phase, error)
+
     def envelope(loop=0, cancel=False, reload=False):
         x = rig()
         route(x, 1, ENVELOPE, 40, 118, a=0.02, d=0.05, r=0.03, loop=loop)
@@ -95,11 +155,14 @@ def regression(tmp):
     assert looping[:4300] == once[:4300] and looping[5000:] != once[5000:]
     assert envelope(loop=1, cancel=True) == envelope(cancel=True) == envelope(loop=1, reload=True)
 
-    def polyphonic(first, second):
+    def polyphonic(first, second, period):
         x = rig()
         x.master(0.1)
         x.param(7, 11, 94)
-        route(x, 1, ENVELOPE, 8, 119, a=0.3, d=0.25, s=0.4, r=0.5)
+        if period:
+            assert x.lfo(7, 1, SAW, 8, 119, period, NOTE, 0.25)
+        else:
+            route(x, 1, ENVELOPE, 8, 119, a=0.3, d=0.25, s=0.4, r=0.5)
         render(x, 256)
         if first:
             x.note(7, 60, 88)
@@ -112,9 +175,11 @@ def regression(tmp):
         pcm.extend(render(x, 192))
         return pcm
 
-    a, b, both = polyphonic(True, False), polyphonic(False, True), polyphonic(True, True)
-    assert max(map(abs, both)) > 16777
-    assert max(abs(z - x - y) for x, y, z in zip(a, b, both)) < 84, 'envelope ages coupled across voices'
+    for period in (0, 0.25, -5):
+        a, b = polyphonic(True, False, period), polyphonic(False, True, period)
+        both = polyphonic(True, True, period)
+        assert max(map(abs, both)) > 16777
+        assert max(abs(z - x - y) for x, y, z in zip(a, b, both)) < 84, 'modulation ages coupled across voices'
 
     def filtered(mode, omit=None):
         x = rig()

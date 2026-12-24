@@ -27,9 +27,9 @@ static void jacquard_start(gb_voice *v, const gb_patch *p, int fresh)
     (void)p;
     Jacquard z = {0};
     if (!fresh) memcpy(&z, v->s.raw, sizeof z);
-    /* Retrigger the per-knob envelopes even if SLOOP reuses the voice. Keep phase
-     * and filter history on that path, just as on the other SLOOP synths. */
-    z.mod = (ModVoice){0};
+    /* Retrigger note LFOs and envelopes even on a reused voice. Preserve its
+     * oscillator phase and filter history. Pitch-only legato skips start. */
+    mod_start(&z.mod);
     memcpy(v->s.raw, &z, sizeof z);
 }
 

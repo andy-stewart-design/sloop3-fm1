@@ -31,6 +31,7 @@ assert.equal(x.rate(), 44100);
 assert.equal(x.frames(), 64);
 assert.equal(x.hit.length, 3);
 assert.equal(x.modulate.length, 11);
+assert.equal(x.lfo.length, 8);
 assert.equal(x.sends.length, 4);
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = fs.openSync(process.argv[3], 'w');
@@ -50,7 +51,7 @@ for (const [label, events] of cases) {
       const [track, steps, div, bytes, expected, count = bytes.length / 8] = args;
       new Uint8Array(x.memory.buffer, x.pattern_buffer(), 1024).set(bytes);
       assert.equal(x.pattern(track, steps, div, count), expected, label);
-    } else if (cmd === 'modulate' || cmd === 'sends') {
+    } else if (cmd === 'modulate' || cmd === 'lfo' || cmd === 'sends') {
       assert.equal(x[cmd](...args.slice(0, -1)), args.at(-1), label);
     } else if (cmd === 'position') {
       assert.equal(x.position(args[0]), args[1], label);
@@ -106,6 +107,7 @@ def cases(synths, kits, jacquard):
         ('voices', 1), ('render', 16), ('note', 3, 60, 0), ('render', 8), ('voices', 0)]
     yield from sequence_cases(reference, acid, first_kit)
     yield from jacquard_cases(jacquard)
+    yield from lfo_cases(jacquard[0][0], reference, first_kit)
     # Fill the pool with modulated voices, then steal one from another slot.
     # Change patches 64 frames into the 96-frame fade: no tail should continue
     # reading a replacement patch, and the new note on slot 5 must survive.
@@ -138,6 +140,50 @@ def jacquard_cases(patches):
         ('transport', 1), ('render', 96),
         ('modulate', 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), ('render', 64),
         ('preset', 7, base), ('transport', 1), ('render', 96), ('panic',), load(7, 16, 2)]
+
+
+def lfo_cases(base, reference, kit):
+    # Clear the kit pattern left by the sequence tests before restarting Play.
+    for mode in range(4):
+        for period in (0.125, -7.3):
+            route = (7, 1, mode + 1, 110, 12, period, mode, 0.27)
+            yield f'Jacquard LFO mode {mode}, period {period}: live and sequenced', [
+                ('panic',), load(4, 16, 2), ('preset', 7, base), ('mixer', 7, 0.7, 0, 0),
+                load(7, 16, 2, (0, 384, 67, 90, 0), (48, 336, 71, 90, 0)),
+                ('tempo', 97), ('lfo', *route, 1), ('note', 7, 60, 100),
+                ('voices', 1), ('render', 41), ('transport', 1), ('render', 8), ('voices', 2),
+                ('tempo', 193), ('render', 70), ('voices', 3),
+                ('transport', 1), ('render', 41), ('transport', 0),
+                ('tempo', 73), ('render', 21), ('note', 7, 60, 0), ('render', 40)]
+
+    route = (7, 4, 3, 127, 0, -32, 3, 1)
+    invalid = [
+        (0, (-1, 8, 5, 6)),             # track bounds, non-Jacquard, kit
+        (1, (0, 6)),                    # unsupported targets
+        (2, (0, 5)),                    # legacy clear/envelope are not LFO waves
+        (3, (-1, 12.5, 'NaN')),
+        (4, (128, 0.5, 'Infinity')),
+        (5, (0, 0.009, -32.01, 'NaN', 'Infinity')),
+        (6, (-1, 4)),
+        (7, (-0.01, 1.01, 'NaN', 'Infinity')),
+    ]
+    yield 'Jacquard LFO rejects invalid writes during a held note', [
+        ('panic',), ('preset', 7, base), ('preset', 5, reference), ('preset', 6, kit),
+        ('lfo', *route, 1), ('note', 7, 57, 100), ('render', 48),
+        *(('lfo', *route[:i], value, *route[i + 1:], 0)
+          for i, values in invalid for value in values),
+        ('voices', 1), ('render', 64), ('panic',), load(7, 16, 2)]
+
+    yield 'steal Jacquard voices with per-note LFOs and render their tails', [
+        ('preset', 5, reference),
+        *(('preset', t, base) for t in range(4)),
+        *(('mixer', t, 0.05, 0, 0) for t in range(4)),
+        *(('lfo', t, 1, 2, 12, 110, 0.125 if t % 2 else -7.3, 3, 0.27, 1) for t in range(4)),
+        *(event for t in range(4) for event in
+          [*(('note', t, n, 90) for n in range(40, 48)), ('render', 16)]),
+        ('voices', 32), ('note', 5, 63, 110), ('voices', 32), ('render', 1),
+        ('tempo', 211), ('note', 5, 65, 110), ('voices', 32), ('render', 4),
+        ('panic',), ('tempo', 120)]
 
 
 def load(track, steps, division, *events, valid=1, count=None):
@@ -313,6 +359,8 @@ def main():
         native.hit.restype = None
         native.modulate.argtypes = [C.c_int] * 3 + [C.c_float] * 7 + [C.c_int]
         native.modulate.restype = C.c_int
+        native.lfo.argtypes = [C.c_int] * 3 + [C.c_float] * 3 + [C.c_int, C.c_float]
+        native.lfo.restype = C.c_int
         for setter in (native.master, native.mix_gain):
             setter.argtypes = [C.c_float]
             setter.restype = None
@@ -349,6 +397,9 @@ def main():
                         track, steps, div, data, expected, count = args
                         native.pattern_buffer().contents[:len(data)] = data
                         assert native.pattern(track, steps, div, count) == expected, label
+                    elif cmd == 'lfo':
+                        values = [float(arg) if isinstance(arg, str) else arg for arg in args[:-1]]
+                        assert native.lfo(*values) == args[-1], label
                     elif cmd in ('modulate', 'sends'):
                         assert getattr(native, cmd)(*args[:-1]) == args[-1], label
                     elif cmd == 'position':

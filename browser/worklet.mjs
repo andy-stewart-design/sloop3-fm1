@@ -180,6 +180,8 @@ export class Loudness {
 
 export const trackCount = 8;
 export const defaultMaster = 10 ** (2 / 20);
+const integerIn = (value, min, max) =>
+  Number.isInteger(value) && value >= min && value <= max;
 
 // Measure delivered samples, not entire blocks (a quantum may end mid-block).
 class ChannelPeak {
@@ -245,7 +247,8 @@ export class Renderer {
     return this.dsp.voices();
   }
 
-  send([action, a, b, c]) {
+  send(command) {
+    const [action, a, b, c] = command;
     switch (action) {
       case "tempo":
         this.dsp.tempo(a);
@@ -293,6 +296,34 @@ export class Renderer {
         if (!this.dsp.modulate(a, b, ...c))
           throw new Error("Invalid Jacquard modulation");
         break;
+      case "lfo": {
+        if (
+          !Array.isArray(command) ||
+          command.length !== 4 ||
+          !Array.isArray(c) ||
+          c.length !== 6
+        )
+          throw new Error("Invalid Jacquard LFO");
+        const [wave, from, to, period, mode, phase] = c;
+        // Reject before WASM can truncate i32s or round out-of-range f32s.
+        if (
+          !integerIn(a, 0, trackCount - 1) ||
+          !integerIn(b, 1, 5) ||
+          !integerIn(wave, 1, 4) ||
+          !integerIn(from, 0, 127) ||
+          !integerIn(to, 0, 127) ||
+          !Number.isFinite(period) ||
+          Math.abs(period) < 0.01 ||
+          Math.abs(period) > 32 ||
+          !integerIn(mode, 0, 3) ||
+          !Number.isFinite(phase) ||
+          phase < 0 ||
+          phase > 1 ||
+          !this.dsp.lfo(a, b, wave, from, to, period, mode, phase)
+        )
+          throw new Error("Invalid Jacquard LFO");
+        break;
+      }
       case "note":
         this.dsp.note(a, b, c);
         break;
