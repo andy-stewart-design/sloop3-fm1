@@ -204,6 +204,19 @@ class ChannelPeak {
   }
 }
 
+const batchActions = new Set([
+  "tempo",
+  "fill",
+  "master",
+  "preset",
+  "sends",
+  "mixer",
+  "param",
+  "lfo",
+  "modulate",
+  "pattern",
+]);
+
 // Only the worklet owns a DSP instance. Patterns use the native ABI's eight-byte
 // records: tick LE16, duration LE16, note, velocity, condition, 1.
 export class Renderer {
@@ -250,10 +263,24 @@ export class Renderer {
   send(command) {
     const [action, a, b, c] = command;
     switch (action) {
+      case "batch":
+        if (!Array.isArray(a)) throw new Error("Invalid edit batch");
+        for (const edit of a) {
+          if (!Array.isArray(edit) || !batchActions.has(edit[0]))
+            throw new Error("Invalid command in edit batch");
+          this.send(edit);
+        }
+        break;
       case "tempo":
         this.dsp.tempo(a);
         break;
       case "transport":
+        if (
+          a === true &&
+          command.length > 2 &&
+          !integerIn(b, 0, Number.MAX_SAFE_INTEGER)
+        )
+          throw new RangeError("Invalid transport generation");
         this.dsp.transport(Number(a));
         this.resetAtStart = a;
         break;
@@ -422,6 +449,8 @@ if (typeof registerProcessor === "function") {
     load = new RenderLoad(sampleRate, !precise);
     ready = false;
     playing = false;
+    failed = false;
+    generation;
     positionFrames = 0;
     frames = 0;
     cpu = { average: 0, peak: 0, overruns: 0, coarse: !precise };
@@ -431,15 +460,27 @@ if (typeof registerProcessor === "function") {
       const { module, master } = options.processorOptions;
       this.renderer = new Renderer(module, sampleRate, master);
       this.port.onmessage = ({ data }) => {
-        this.renderer.send(data);
+        if (this.failed) return;
+        try {
+          this.renderer.send(data);
+        } catch (error) {
+          this.failed = true;
+          this.port.postMessage({
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
         if (data[0] === "transport") {
           this.playing = data[1];
+          this.generation = data[1] === true ? data[2] : undefined;
           this.positionFrames = sampleRate;
         } else if (data[0] === "panic") this.playing = false;
       };
     }
 
     process(_inputs, outputs) {
+      // Worklet outputs start silent. Do not deliver even buffered PCM after a failure.
+      if (this.failed) return false;
       const [left, right] = outputs[0];
       const start = now();
       this.renderer.render(left, right);
@@ -455,7 +496,12 @@ if (typeof registerProcessor === "function") {
         (this.positionFrames += left.length) >= sampleRate / 50
       ) {
         this.positionFrames = 0;
-        this.port.postMessage({ positions: this.renderer.positions() });
+        const positions = this.renderer.positions();
+        this.port.postMessage(
+          this.generation === undefined
+            ? { positions }
+            : { positions, generation: this.generation },
+        );
       }
       this.frames += left.length;
       if (this.frames >= sampleRate / 20) {

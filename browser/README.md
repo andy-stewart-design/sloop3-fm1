@@ -52,6 +52,17 @@ Drum notes are lane numbers 0–15, **not** MIDI pitches.
 | `["mixer", track, { level, pan, mute }]`                             | Level 0–100, pan −100…100, sequence mute (not live input).     |
 | `["master", gain]` / `["resetLoudness"]` / `["panic"]`               | Adjust gain, reset measurement, or stop and silence voices.    |
 
+Send `["batch", commands]` to apply validated main-thread edits in order in
+one port callback, without rendering between commands. The allowed edits are
+`tempo`, `fill`, `master`, `preset`, `sends`, `mixer`, `param`, `lfo`,
+`modulate` and `pattern`. Batches cannot contain live input, transport,
+`panic`, `resetLoudness` or another batch. There is no staging, bar alignment,
+acknowledgement or rollback.
+
+If a renderer command throws (inside or outside a batch), the processor sends
+`{ error: string }`, ignores later messages and stops rendering rather than
+playing partially applied edits. The host should dispose of the failed node.
+
 Synth presets supply their own sends; only send edited values afterwards.
 Kit loads retain the previous sends. To start a kit dry, follow its preset
 with `["sends", track, [0, 0, 0]]`.
@@ -106,9 +117,13 @@ velocity, condition, and 1 (single trigger). A step is 96 local ticks.
 Wrap starts into the loop before sending. A changed pattern releases that
 track's sequenced notes; this is **not** a queued whole-score replacement.
 
-The port reports eight playheads in slot order as `{ positions }` while playing and separately
-reports voices, render load, stereo peaks, limiter reduction, LUFS and true
-peak. Reports describe rendered audio, never clock the sequencer.
+The port reports eight playheads in slot order while playing. A
+`["transport", true, generation]` Play includes that nonnegative safe integer
+in every playhead report as `{ positions, generation }` until Stop, Panic, or
+another Play. Legacy `["transport", true]` reports only `{ positions }`, even
+after a previous Play supplied a token. Meter reports are unchanged: voices,
+render load, stereo peaks, limiter reduction, LUFS and true peak. Reports
+describe rendered audio, never clock the sequencer.
 
 ## Tests
 

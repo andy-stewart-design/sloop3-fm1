@@ -44,6 +44,7 @@ function instrument(master) {
   return {
     send: (...data) => processor.port.onmessage({ data }),
     messages: processor.messages,
+    processor,
     render(frames) {
       const stereo = [new Float32Array(frames), new Float32Array(frames)];
       // Ensure even silent output was written on both channels.
@@ -170,11 +171,16 @@ test("Play reports native positions after render, and eight-byte events honor fi
   sloop.send("pattern", 5, pattern(2, 2));
   sloop.send("pattern", 6, pattern(1, 2));
   sloop.send("pattern", 7, pattern(7, 4));
-  assert.throws(() => sloop.send("pattern", 0, pattern(0, 2)), /rejected/);
+  const { renderer } = sloop.processor;
+  assert.throws(() => renderer.send(["pattern", 0, pattern(0, 2)]), /rejected/);
   for (const length of [7, 9, 129 * 8]) {
     assert.throws(
       () =>
-        sloop.send("pattern", 0, { ...synth, bytes: new Uint8Array(length) }),
+        renderer.send([
+          "pattern",
+          0,
+          { ...synth, bytes: new Uint8Array(length) },
+        ]),
       /Invalid sequence pattern bytes/,
     );
   }
@@ -205,6 +211,110 @@ test("Play reports native positions after render, and eight-byte events honor fi
   renderFrames(sloop, 2477);
   assert.equal(sloop.positions.length, panicked);
   assert.equal(sloop.meter.voices, 0);
+});
+
+test("one batch applies live edits in order before the next render", () => {
+  function take(order, batched) {
+    const sloop = instrument();
+    sloop.send("transport", true);
+    renderFrames(sloop, 64);
+    const preset = ["preset", 0, 198];
+    const sends = ["sends", 0, [0, 0, 127]];
+    const commands = [
+      ...(order ? [preset, sends] : [sends, preset]),
+      ["tempo", 240],
+      ["fill", true],
+      ["master", 0.5],
+      ["mixer", 0, { level: 70, pan: -100, mute: false }],
+      ["param", 0, 4, 84],
+      ["modulate", 0, 1, [1, 8, 119, -3, 0, 0, 0, 0, 0]],
+      ["lfo", 0, 1, [3, 123, 0, 0.0625, 0, 0]],
+      ["pattern", 0, pattern(7, 2, [[0, 384, 60, 110, 1]])],
+    ];
+    const count = sloop.messages.length;
+    if (batched) sloop.send("batch", commands);
+    else for (const command of commands) sloop.send(...command);
+    assert.equal(sloop.messages.length, count);
+    return renderFrames(sloop, 26000);
+  }
+  const stereo = take(true, true);
+  assert.ok(peak(stereo[0]) > 0);
+  assert.deepEqual(stereo, take(true, false));
+  assert.notDeepEqual(stereo, take(false, true));
+});
+
+test("a rejected edit in a batch reports a fatal error and silences buffered PCM", () => {
+  const sloop = instrument();
+  sloop.send("preset", 0, 0);
+  sloop.send("note", 0, 60, 104);
+  assert.ok(peak(sloop.render(2433)[0]) > 0);
+  const before = sloop.messages.length;
+  sloop.send("batch", [
+    ["master", 0.5],
+    ["sends", 0, [0, 0, 128]],
+  ]);
+  assert.deepEqual(sloop.messages.slice(before), [
+    { error: "Invalid send level" },
+  ]);
+  const stereo = [new Float32Array(128), new Float32Array(128)];
+  assert.equal(sloop.processor.process([], [stereo]), false);
+  assert.deepEqual(stereo.map(peak), [0, 0]);
+  sloop.send("transport", true, 0);
+  sloop.send("sends", 0, [0, 0, 128]);
+  assert.equal(sloop.processor.process([], [stereo]), false);
+  assert.equal(sloop.messages.length, before + 1);
+});
+
+test("batches reject commands outside the edit vocabulary", () => {
+  const renderer = new Renderer(module, rate);
+  assert.throws(() => renderer.send(["batch", null]), /Invalid edit batch/);
+  for (const command of [
+    ["note", 0, 60, 104],
+    ["hit", 7, 0, 106],
+    ["panic"],
+    ["resetLoudness"],
+    ["transport", true],
+    ["batch", []],
+    ["unknown"],
+    "tempo",
+  ]) {
+    assert.throws(
+      () => renderer.send(["batch", [command]]),
+      /Invalid command in edit batch/,
+    );
+  }
+});
+
+test("playhead reports echo only the current Play generation when present", () => {
+  const sloop = instrument();
+  const lastReport = () => sloop.messages.findLast((data) => data.positions);
+  const start = [0, 0, 0, 0, 0, 0, 0, 0];
+  sloop.send("transport", true, 0);
+  sloop.render(128);
+  assert.deepEqual(lastReport(), { positions: start, generation: 0 });
+  renderFrames(sloop, rate / 50);
+  assert.equal(lastReport().generation, 0);
+  sloop.send("transport", true, Number.MAX_SAFE_INTEGER);
+  sloop.render(128);
+  assert.deepEqual(lastReport(), {
+    positions: start,
+    generation: Number.MAX_SAFE_INTEGER,
+  });
+  sloop.send("transport", false);
+  const stopped = sloop.positions.length;
+  renderFrames(sloop, rate / 50);
+  assert.equal(sloop.positions.length, stopped);
+  sloop.send("transport", true);
+  sloop.render(128);
+  assert.deepEqual(lastReport(), { positions: start });
+
+  for (const token of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "0", undefined]) {
+    const invalid = instrument();
+    invalid.send("transport", true, token);
+    assert.deepEqual(invalid.messages, [
+      { error: "Invalid transport generation" },
+    ]);
+  }
 });
 
 test("hits route to either kit, and the default kit slot can become a synth", () => {
@@ -259,7 +369,12 @@ test("changing a playing track's role clears its events without restarting its c
 
   sloop.send("preset", 0, 159);
   assert.throws(
-    () => sloop.send("pattern", 0, pattern(7, 2, [[0, 96, 16, 100, 0]])),
+    () =>
+      sloop.processor.renderer.send([
+        "pattern",
+        0,
+        pattern(7, 2, [[0, 96, 16, 100, 0]]),
+      ]),
     /rejected/,
   );
   assert.equal(peak(renderFrames(sloop, 2432)[0]), 0);
@@ -309,18 +424,18 @@ test("Jacquard modulation, filter and each send change PCM like direct WASM", ()
     assert.notDeepEqual(take({ sends }), dry, `sends ${sends}`);
   }
 
-  const sloop = instrument();
+  const renderer = new Renderer(module, rate);
   assert.throws(
-    () => sloop.send("sends", 7, [0, 0, 128]),
+    () => renderer.send(["sends", 7, [0, 0, 128]]),
     /Invalid send level/,
   );
   assert.throws(
-    () => sloop.send("modulate", 6, 1, source),
+    () => renderer.send(["modulate", 6, 1, source]),
     /Invalid Jacquard modulation/,
   );
-  sloop.send("preset", 6, jacquard);
+  renderer.send(["preset", 6, jacquard]);
   assert.throws(
-    () => sloop.send("modulate", 6, 1, [1, 0, 127, 0, 0, 0, 0, 0, 0]),
+    () => renderer.send(["modulate", 6, 1, [1, 0, 127, 0, 0, 0, 0, 0, 0]]),
     /Invalid Jacquard modulation/,
   );
 });
@@ -359,7 +474,10 @@ test("invalid Jacquard LFO commands leave the sounding route unchanged", () => {
   const track = 6;
   const source = [1, 12, 110, -3, 3, 0.25];
   const reject = (...args) =>
-    assert.throws(() => sloop.send("lfo", ...args), /Invalid Jacquard LFO/);
+    assert.throws(
+      () => sloop.processor.renderer.send(["lfo", ...args]),
+      /Invalid Jacquard LFO/,
+    );
   reject(track, 1, source); // Not yet a Jacquard track (native rejection).
   sloop.send("preset", track, 195);
   dsp.preset(track, 195);
