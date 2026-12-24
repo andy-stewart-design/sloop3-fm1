@@ -33,6 +33,10 @@ assert.equal(x.hit.length, 3);
 assert.equal(x.modulate.length, 11);
 assert.equal(x.lfo.length, 8);
 assert.equal(x.sends.length, 4);
+assert.equal(x.bar_due.length, 0);
+assert.equal(x.split_bar.length, 0);
+assert.equal(x.stage_pattern.length, 5);
+assert.equal(x.commit_patterns.length, 0);
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = fs.openSync(process.argv[3], 'w');
 const meter = Buffer.alloc(4);
@@ -47,11 +51,12 @@ for (const [label, events] of cases) {
         meter.writeFloatLE(gain);
         fs.writeSync(out, meter);
       }
-    } else if (cmd === 'pattern') {
-      const [track, steps, div, bytes, expected, count = bytes.length / 8] = args;
+    } else if (cmd === 'pattern' || cmd === 'stage_pattern') {
+      const [track, steps, div, bytes, expected, count, ...kind] = args;
       new Uint8Array(x.memory.buffer, x.pattern_buffer(), 1024).set(bytes);
-      assert.equal(x.pattern(track, steps, div, count), expected, label);
-    } else if (cmd === 'modulate' || cmd === 'lfo' || cmd === 'sends') {
+      assert.equal(x[cmd](track, steps, div, count, ...kind), expected, label);
+    } else if (cmd === 'modulate' || cmd === 'lfo' || cmd === 'sends' ||
+               cmd === 'split_bar' || cmd === 'commit_patterns') {
       assert.equal(x[cmd](...args.slice(0, -1)), args.at(-1), label);
     } else if (cmd === 'position') {
       assert.equal(x.position(args[0]), args[1], label);
@@ -119,6 +124,7 @@ def cases(synths, kits, jacquard):
         ('render', 64), ('voices', 32), ('note', 5, 63, 110), ('voices', 32), ('render', 1),
         *(('preset', t, reference) for t in range(4)),
         ('voices', 1), ('render', 16), ('voices', 1), ('panic',)]
+    yield from replacement_cases(reference, first_kit)
 
 
 def jacquard_cases(patches):
@@ -189,6 +195,60 @@ def lfo_cases(base, reference, kit):
 def load(track, steps, division, *events, valid=1, count=None):
     packed = b''.join(struct.pack('<HHBBBB', *event, 1) for event in events)
     return ('pattern', track, steps, division, list(packed), valid, len(events) if count is None else count)
+
+
+def stage(track, steps, division, drums, *events, valid=1, count=None):
+    _, *args = load(track, steps, division, *events, valid=valid, count=count)
+    return ('stage_pattern', *args, drums)
+
+
+def replacement_cases(reference, kit):
+    yield 'stopped promotion validates all slots and stages future kinds', [
+        ('panic',), ('split_bar', 0), ('commit_patterns', 0),
+        *(('preset', t, reference) for t in range(8)),
+        *(load(t, 16, 2) for t in range(8)),
+        stage(8, 16, 2, 0, valid=0), stage(0, 0, 2, 0, valid=0),
+        stage(0, 16, 10, 0, valid=0), stage(0, 16, 2, 2, valid=0),
+        stage(0, 16, 2, 0, valid=0, count=129),
+        stage(0, 16, 2, 1, (0, 96, 16, 100, 0), valid=0),
+        stage(0, 16, 2, 0, (1536, 96, 60, 100, 0), valid=0),
+        stage(0, 16, 2, 0, (0, 0, 60, 100, 0), valid=0),
+        stage(0, 16, 2, 0, (0, 96, 60, 100, 3), valid=0),
+        stage(0, 16, 2, 1, (76, 1, 15, 100, 0), (0, 96, 0, 100, 0)),
+        *(stage(t, 5, 0, 0, (0, 192, 50 + t, 100, 0)) for t in range(1, 7)),
+        ('commit_patterns', 0), stage(7, 7, 2, 0, (96, 96, 60, 100, 0)),
+        stage(7, 3, 2, 0, (0, 96, 60, 100, 0)), ('commit_patterns', 0),
+        ('transport', 1), ('render', 1), ('voices', 0),
+        ('preset', 0, kit), ('panic',), ('commit_patterns', 1), ('commit_patterns', 0),
+        ('position', 0, -1), ('voices', 0), ('transport', 1), ('render', 1), ('voices', 8),
+        ('render', 44), ('position', 0, 0), ('position', 7, 0), ('position', 6, 1), ('panic',)]
+
+    yield 'split excludes downbeat and preserves held gates and independent phase', [
+        *(('preset', t, reference) for t in range(8)),
+        ('param', 0, 11, 0), ('tempo', 120),
+        load(0, 32, 2, (1440, 288, 60, 100, 0)), load(1, 16, 2, (0, 300, 61, 100, 0)),
+        load(2, 7, 2), load(3, 16, 2, (1535, 500, 65, 100, 0)),
+        *(load(t, 16, 2) for t in range(4, 8)),
+        ('transport', 1), ('render', 1377), ('voices', 1), ('position', 2, 1), ('split_bar', 0),
+        stage(0, 32, 9, 0), stage(1, 16, 2, 0, (0, 300, 62, 100, 0)),
+        stage(2, 5, 2, 0), stage(3, 16, 2, 0, (1535, 96, 69, 100, 0)),
+        *(stage(t, 16, 2, 0) for t in range(4, 8)),
+        ('render', 1), ('voices', 1), ('split_bar', 1), ('split_bar', 0), ('voices', 2),
+        ('position', 2, 2), ('commit_patterns', 1), ('voices', 2), ('position', 2, 1),
+        ('render', 1), ('voices', 2), ('render', 1), ('voices', 3),
+        # 1729 is the original global exclusive-end threshold. A rounded local
+        # deadline on 2BAR would release at tick 1760 instead.
+        ('render', 171), ('voices', 3), ('render', 12), ('voices', 2), ('panic',)]
+
+    yield 'split block uses old tempo remainder and the next block uses new tempo', [
+        ('tempo', 144),
+        load(0, 16, 2, (0, 500, 60, 100, 145)),  # only the old second loop's downbeat
+        *(load(t, 16, 2) for t in range(1, 8)),
+        stage(0, 16, 2, 0, (0, 500, 62, 100, 0), (1, 500, 64, 100, 0), (2, 500, 66, 100, 0)),
+        *(stage(t, 16, 2, 0) for t in range(1, 8)),
+        ('transport', 1), ('render', 1148), ('voices', 0), ('split_bar', 1), ('voices', 0),
+        ('tempo', 240), ('commit_patterns', 1), ('render', 1), ('voices', 1),
+        ('render', 1), ('voices', 3), ('panic',)]
 
 
 def eight_track_cases(reference, kit, other_kit):
@@ -393,14 +453,14 @@ def main():
                             if label == 'converted eighth track retains mute and pan' and args[0] == 16:
                                 assert channel_peaks[1] > 128 and channel_peaks[0] * 100 < channel_peaks[1], channel_peaks
                             error = max(error, max(abs(x - y) for x, y in zip(a, b)))
-                    elif cmd == 'pattern':
-                        track, steps, div, data, expected, count = args
+                    elif cmd in ('pattern', 'stage_pattern'):
+                        track, steps, div, data, expected, count, *kind = args
                         native.pattern_buffer().contents[:len(data)] = data
-                        assert native.pattern(track, steps, div, count) == expected, label
+                        assert getattr(native, cmd)(track, steps, div, count, *kind) == expected, label
                     elif cmd == 'lfo':
                         values = [float(arg) if isinstance(arg, str) else arg for arg in args[:-1]]
                         assert native.lfo(*values) == args[-1], label
-                    elif cmd in ('modulate', 'sends'):
+                    elif cmd in ('modulate', 'sends', 'split_bar', 'commit_patterns'):
                         assert getattr(native, cmd)(*args[:-1]) == args[-1], label
                     elif cmd == 'position':
                         assert native.position(args[0]) == args[1], label

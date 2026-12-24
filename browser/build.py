@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BROWSER = ROOT / 'browser'
 BUILD = ROOT / 'build/browser'
 WASM = BUILD / 'sloop3.wasm'
-EXPORTS = 'init rate frames render preset param modulate lfo note hit panic voices master mix_gain limiter tempo transport fill position mixer sends pattern_buffer pattern'.split()
+EXPORTS = 'init rate frames render preset param modulate lfo note hit panic voices master mix_gain limiter tempo transport fill position mixer sends pattern_buffer pattern bar_due split_bar stage_pattern commit_patterns'.split()
 CFLAGS = ['-O2', '-std=c11', '-ffp-contract=off', '-DSLOOP_BROWSER', '-I', ROOT]
 
 

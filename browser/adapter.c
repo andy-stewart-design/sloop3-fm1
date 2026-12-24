@@ -12,7 +12,7 @@ _Static_assert(GB_BLOCK == 64, "the adapter ABI renders 64 frames");
 _Static_assert(SP_ATK == 8 && SP_DEC == 9 && SP_SUS == 10 && SP_REL == 11 && SP_TRIM == 15,
                "the adapter ABI uses firmware parameter IDs");
 
-enum { DEFAULT_KIT_TRACK = 7, RECORD_BYTES = 8 };
+enum { DEFAULT_KIT_TRACK = 7, RECORD_BYTES = 8, STAGED_PATTERN = 1 };
 _Static_assert(SEQ_NTRK == 8 && GB_NTRACK == SEQ_NTRK && GB_NVOICE == 32, "track and voice layout");
 static gb_sound sound;
 static seq_t sequencer;
@@ -20,6 +20,10 @@ static uint8_t records[SEQ_PATEV * RECORD_BYTES];
 static int16_t fx_mem[GB_FX_MEM], punch_mem[GB_PUNCH_MEM];
 static int32_t output[2 * GB_BLOCK];
 static int initialized, rendering;
+static uint8_t staged, staged_div[SEQ_NTRK], staged_drums[SEQ_NTRK];
+static const uint64_t bar_pos = (uint64_t)SEQ_BAR << 16;
+static uint64_t split_start, split_rest;
+static int split_pending;  /* A zero remainder is still a split. */
 
 static void sequence_on(seq_t *s, int track, int midi, int velocity)
 {
@@ -58,16 +62,42 @@ void init(void)
 
 int rate(void) { return (int)GB_SR; }
 int frames(void) { return GB_BLOCK; }
+int bar_due(void)
+{
+    return sequencer.playing && !split_pending &&
+           seq_block_inc(&sequencer, GB_BLOCK) >= bar_pos - sequencer.pos % bar_pos;
+}
+
+int split_bar(void)
+{
+    if (!sequencer.playing || split_pending) return 0;
+    uint64_t inc = seq_block_inc(&sequencer, GB_BLOCK);
+    uint64_t before_bar = bar_pos - sequencer.pos % bar_pos;
+    if (inc < before_bar) return 0;
+    split_start = sequencer.pos;
+    split_rest = inc - before_bar;
+    split_pending = 1;
+    /* Same integer end as an ordinary advance, but stop before the downbeat.
+     * A split necessarily dispatches all pre-bar events before any post-bar
+     * events, rather than visiting both sides together for each track. */
+    seq_advance_by(&sequencer, before_bar);
+    return 1;
+}
+
 const int32_t *render(void)
 {
     if (initialized) {
         rendering = 1;
         if (sequencer.playing) {
-            uint64_t bar = (uint64_t)SEQ_BAR << 16;
-            sound.bar = (uint32_t)(sequencer.pos / bar);
-            sound.grid = (float)(sequencer.pos % bar) * (sound.beat / (65536.0f * 4 * SEQ_TPS));
-            seq_advance(&sequencer, GB_BLOCK);
+            /* Effects render the whole block, so their phase starts where
+             * the unsplit block would have started, not on the bar line. */
+            uint64_t start = split_pending ? split_start : sequencer.pos;
+            sound.bar = (uint32_t)(start / bar_pos);
+            sound.grid = (float)(start % bar_pos) * (sound.beat / (65536.0f * 4 * SEQ_TPS));
+            if (split_pending) seq_advance_by(&sequencer, split_rest);
+            else seq_advance(&sequencer, GB_BLOCK);
         }
+        split_pending = 0;
         snd_render(&sound, output);
         mod_clock(sequencer.playing ? (double)sequencer.pos / (65536.0 * SEQ_BAR) : -1.0, sequencer.bpm);
     }
@@ -85,6 +115,7 @@ void tempo(int bpm)
 void transport(int on)
 {
     if (!initialized) return;
+    split_pending = 0;
     if (on) mod_play();
     seq_play(&sequencer, on != 0);
     sound.playing = (uint8_t)sequencer.playing;
@@ -142,24 +173,28 @@ static int valid_condition(int c)
            ((c & 0xc0) == SEQ_CYCLE && cycle >= 2 && (c & 7) < cycle);
 }
 
-int pattern(int track, int steps, int division, int count)
+static int pattern_order(int track, int steps, int division, int count, int drums, uint8_t *order)
 {
     if (!initialized || (unsigned)track >= SEQ_NTRK || steps < 1 || steps > SEQ_MAXSTEPS ||
-        (unsigned)division >= SEQ_NDIV || (unsigned)count > SEQ_PATEV) return 0;
-
-    /* Match the loader's stable tick order so we can retain the exact lengths
-     * (the hardware editor clamps to [12, loop length]). Validate before editing. */
-    uint8_t order[SEQ_PATEV];
+        (unsigned)division >= SEQ_NDIV || (unsigned)count > SEQ_PATEV || (unsigned)drums > 1) return 0;
     for (int i = 0; i < count; ++i) {
         const uint8_t *r = records + i * RECORD_BYTES;
         int tick = le16(r), len = le16(r + 2);
         if (tick >= steps * SEQ_TPS || len < 1 || len > SEQ_MAXSTEPS * SEQ_TPS ||
-            r[4] > (is_kit(track) ? 15 : 127) || r[5] < 1 || r[5] > 127 ||
+            r[4] > (drums ? 15 : 127) || r[5] < 1 || r[5] > 127 ||
             !valid_condition(r[6]) || r[7] != 1) return 0;
         int j = i;
         while (j > 0 && le16(records + order[j - 1] * RECORD_BYTES) > tick) { order[j] = order[j - 1]; --j; }
         order[j] = (uint8_t)i;
     }
+    return 1;
+}
+
+int pattern(int track, int steps, int division, int count)
+{
+    /* Match the loader's stable tick order and retain exact lengths. */
+    uint8_t order[SEQ_PATEV];
+    if ((unsigned)track >= SEQ_NTRK || !pattern_order(track, steps, division, count, is_kit(track), order)) return 0;
 
     seq_track *t = &sequencer.t[track];
     seq_pat *p = &t->pat[0];
@@ -175,7 +210,41 @@ int pattern(int track, int steps, int division, int count)
         seq_pat_put2(&sequencer, track, 0, 0, steps, records, count, RECORD_BYTES);
         for (int i = 0; i < count; ++i) p->ev[i].len = (uint16_t)le16(records + order[i] * RECORD_BYTES + 2);
     }
-    if (t->div != division) seq_set_div(&sequencer, track, division);
+    if (t->div != division) seq_set_div_keep_ends(&sequencer, track, division);
+    return 1;
+}
+
+int stage_pattern(int track, int steps, int division, int count, int drums)
+{
+    uint8_t order[SEQ_PATEV];
+    if (!pattern_order(track, steps, division, count, drums, order)) return 0;
+    /* The browser always plays slot 0. Preset changes clear only that slot. */
+    seq_pat *p = &sequencer.t[track].pat[STAGED_PATTERN];
+    p->steps = (uint16_t)steps;
+    p->n = (uint16_t)count;
+    for (int i = 0; i < count; ++i) {
+        const uint8_t *r = records + order[i] * RECORD_BYTES;
+        p->ev[i] = (seq_ev){ (uint16_t)le16(r), (uint16_t)le16(r + 2), r[4], r[5], r[6], r[7] };
+    }
+    staged_div[track] = (uint8_t)division;
+    staged_drums[track] = (uint8_t)drums;
+    staged |= 1u << track;
+    return 1;
+}
+
+int commit_patterns(void)
+{
+    if (staged != (1u << SEQ_NTRK) - 1u) return 0;
+    for (int i = 0; i < SEQ_NTRK; ++i) if (staged_drums[i] != is_kit(i)) return 0;
+    for (int i = 0; i < SEQ_NTRK; ++i) {
+        seq_track *t = &sequencer.t[i];
+        seq_pat *live = &t->pat[0], *next = &t->pat[STAGED_PATTERN];
+        live->steps = next->steps;
+        live->n = next->n;
+        memcpy(live->ev, next->ev, next->n * sizeof(seq_ev));
+        if (t->div != staged_div[i]) seq_set_div_keep_ends(&sequencer, i, staged_div[i]);
+    }
+    staged = 0;
     return 1;
 }
 

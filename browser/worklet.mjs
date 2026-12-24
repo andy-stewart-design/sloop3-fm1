@@ -217,6 +217,191 @@ const batchActions = new Set([
   "pattern",
 ]);
 
+// Factory IDs from app/presets.h; the adapter's INIT and Jacquard IDs follow.
+const kitPreset = (id) => integerIn(id, 153, 189);
+const parameterActions = new Set(["param", "lfo", "modulate"]);
+const emptyPattern = { length: 16, division: 2, bytes: new Uint8Array(0) };
+const nativeBpm = (bpm) => Math.max(40, Math.min(240, bpm | 0));
+const sameArray = (a, b) =>
+  a.length === b.length && a.every((value, i) => value === b[i]);
+function checkPattern({ length, division, bytes }) {
+  if (!integerIn(length, 1, 128) || !integerIn(division, 0, 9))
+    throw new RangeError(
+      "SLOOP rejected a sequence pattern: invalid length or division",
+    );
+  // A partial record would otherwise be truncated by the WASM i32 argument.
+  if (
+    !(bytes instanceof Uint8Array) ||
+    bytes.length % 8 !== 0 ||
+    bytes.length > 128 * 8
+  )
+    throw new RangeError("Invalid sequence pattern bytes");
+}
+
+const samePattern = (a, b) =>
+  a.length === b.length &&
+  a.division === b.division &&
+  sameArray(a.bytes, b.bytes);
+const sameMixer = (a, b) =>
+  a?.level === b.level && a.pan === b.pan && a.mute === b.mute;
+
+// Legacy modulate can describe the same LFO, but uses a falling saw and
+// an implicit clock. Compare the effective route rather than its spelling.
+function comparableLfo([action, , , source]) {
+  const [wave, from, to, period, mode, phase] = source;
+  if (action === "modulate" && !integerIn(wave, 1, 4)) return;
+  const legacySaw = action === "modulate" && wave === 3;
+  return [
+    wave,
+    legacySaw ? to : from,
+    legacySaw ? from : to,
+    Math.fround(period),
+    (action === "lfo" && mode) || (period > 0 ? 1 : 2),
+    action === "lfo" && phase !== 1 ? Math.fround(phase) : 0,
+  ];
+}
+
+function sameParameter(before, next) {
+  if (before[0] === "param" || next[0] === "param")
+    return before[0] === next[0] && before[3] === next[3];
+  if (before[0] === next[0] && sameArray(before[3], next[3])) return true;
+  const oldLfo = comparableLfo(before);
+  const newLfo = comparableLfo(next);
+  return !!oldLfo && !!newLfo && sameArray(oldLfo, newLfo);
+}
+
+function rememberTrack(track, edit) {
+  switch (edit[0]) {
+    case "preset": {
+      const id = edit[2] | 0;
+      if (!integerIn(id, 0, 208)) break;
+      const drums = kitPreset(id);
+      if (track.drums !== drums)
+        track.pattern = { ...track.pattern, bytes: emptyPattern.bytes };
+      track.drums = drums;
+      track.preset = id;
+      track.parameters.clear();
+      track.sends = undefined;
+      break;
+    }
+    case "sends":
+    case "mixer":
+    case "pattern":
+      track[edit[0]] = edit[2];
+      break;
+    default:
+      track.parameters.set(edit[2], edit);
+  }
+}
+
+// The TS caller validates musical values. Check the shape, indices and
+// ordering of the wire snapshot before replacing the pending plan.
+function validateScore(score) {
+  if (
+    !integerIn(score?.bpm, 40, 240) ||
+    !Array.isArray(score.tracks) ||
+    score.tracks.length !== trackCount
+  )
+    throw new Error("Invalid replacement score");
+  for (const [index, slot] of score.tracks.entries()) {
+    const { drums, edits, defaults } = slot ?? {};
+    if (
+      typeof drums !== "boolean" ||
+      !Array.isArray(edits) ||
+      edits.length < 3 ||
+      !Array.isArray(defaults)
+    )
+      throw new Error("Invalid replacement track");
+
+    const preset = edits[0],
+      mixer = edits.at(-2),
+      pattern = edits.at(-1);
+    if (
+      preset?.[0] !== "preset" ||
+      mixer?.[0] !== "mixer" ||
+      pattern?.[0] !== "pattern" ||
+      preset[1] !== index ||
+      mixer[1] !== index ||
+      pattern[1] !== index ||
+      !integerIn(preset[2], 0, 208) ||
+      kitPreset(preset[2]) !== drums ||
+      (drums && edits.at(-3)?.[0] !== "sends")
+    )
+      throw new Error("Invalid replacement strip");
+    const { level, pan, mute } = mixer[2];
+    if (
+      !Number.isFinite(level) ||
+      level < 0 ||
+      level > 100 ||
+      !Number.isFinite(pan) ||
+      Math.abs(pan) > 100 ||
+      typeof mute !== "boolean"
+    )
+      throw new Error("Invalid replacement mixer");
+    checkPattern(pattern[2]);
+
+    for (const edit of [...edits.slice(1, -2), ...defaults]) {
+      if (!Array.isArray(edit) || edit[1] !== index)
+        throw new Error("Invalid replacement field");
+      const [action, , value, source] = edit;
+      if (action === "sends") {
+        if (
+          !Array.isArray(value) ||
+          value.length !== 3 ||
+          !value.every((v) => integerIn(v, 0, 127))
+        )
+          throw new Error("Invalid replacement sends");
+      } else if (
+        drums ||
+        !parameterActions.has(action) ||
+        !Number.isInteger(value) ||
+        (action === "param"
+          ? !Number.isFinite(source)
+          : !Array.isArray(source) ||
+            source.length !== (action === "lfo" ? 6 : 9) ||
+            !source.every(Number.isFinite))
+      ) {
+        throw new Error("Invalid replacement parameter");
+      }
+    }
+  }
+}
+
+// Prepare only while receiving messages. A preset establishes the baseline
+// for a new sound; on an unchanged sound restore touched factory values too.
+function scorePlan(active, score) {
+  const edits = [];
+  const { bpm } = score;
+  if (active.bpm !== bpm) edits.push(["tempo", bpm]);
+  const tracks = score.tracks.map(({ edits: incoming, defaults }, i) => {
+    const before = active.tracks[i];
+    const next = { ...before, parameters: new Map(before.parameters) };
+    function add(edit) {
+      edits.push(edit);
+      rememberTrack(next, edit);
+    }
+    function soundEdit(edit, factory) {
+      if (edit[0] === "sends") {
+        if (next.sends ? !sameArray(next.sends, edit[2]) : !factory) add(edit);
+      } else {
+        const previous = next.parameters.get(edit[2]);
+        if (previous ? !sameParameter(previous, edit) : !factory) add(edit);
+      }
+    }
+    const reload = before.preset !== incoming[0][2];
+    if (reload) add(incoming[0]);
+    for (let j = 1; j < incoming.length - 2; j++) soundEdit(incoming[j], false);
+    if (!reload) for (const edit of defaults) soundEdit(edit, true);
+
+    const mixer = incoming.at(-2);
+    if (!sameMixer(next.mixer, mixer[2])) add(mixer);
+    const pattern = incoming.at(-1);
+    if (!samePattern(next.pattern, pattern[2])) add(pattern);
+    return next;
+  });
+  return { edits, state: { bpm, tracks } };
+}
+
 // Only the worklet owns a DSP instance. Patterns use the native ABI's eight-byte
 // records: tick LE16, duration LE16, note, velocity, condition, 1.
 export class Renderer {
@@ -227,7 +412,21 @@ export class Renderer {
   minGain = 1;
   frames = 0;
 
-  constructor(module, rate, master = defaultMaster) {
+  playing = false;
+  activeVersion = 0;
+  latestVersion = 0;
+  pending;
+  state = {
+    bpm: 120,
+    tracks: Array.from({ length: trackCount }, (_, track) => ({
+      drums: track === 7,
+      parameters: new Map(),
+      pattern: emptyPattern,
+    })),
+  };
+
+  constructor(module, rate, master = defaultMaster, notify = (_message) => {}) {
+    this.notify = notify;
     const dsp = new WebAssembly.Instance(module).exports;
     dsp._initialize?.();
     if (rate !== dsp.rate()) throw new Error("SLOOP 3 requires 44.1 kHz");
@@ -261,19 +460,26 @@ export class Renderer {
   }
 
   send(command) {
-    const [action, a, b, c] = command;
+    const [action, a, b, c, baseVersion] = command;
     switch (action) {
-      case "batch":
+      case "queue":
+      case "replace":
+        this.replaceScore(action === "queue", a, b);
+        return;
+      case "batch": {
         if (!Array.isArray(a)) throw new Error("Invalid edit batch");
+        let changedScore = false;
         for (const edit of a) {
           if (!Array.isArray(edit) || !batchActions.has(edit[0]))
             throw new Error("Invalid command in edit batch");
-          this.send(edit);
+          const global = edit[0] === "master" || edit[0] === "fill";
+          if (!global && b !== undefined && b !== this.activeVersion) continue;
+          this.liveEdit(edit);
+          changedScore ||= !global;
         }
-        break;
-      case "tempo":
-        this.dsp.tempo(a);
-        break;
+        if (changedScore) this.replan();
+        return;
+      }
       case "transport":
         if (
           a === true &&
@@ -283,9 +489,105 @@ export class Renderer {
           throw new RangeError("Invalid transport generation");
         this.dsp.transport(Number(a));
         this.resetAtStart = a;
-        break;
+        this.playing = !!a;
+        if (!this.playing && this.pending) this.promote(this.pending, true);
+        return;
       case "resetLoudness":
         this.loudness.reset();
+        return;
+      case "note":
+        if (
+          c === 0 ||
+          baseVersion === undefined ||
+          baseVersion === this.activeVersion
+        )
+          this.dsp.note(a, b, c);
+        return;
+      case "hit":
+        if (baseVersion === undefined || baseVersion === this.activeVersion)
+          this.dsp.hit(a, b, c);
+        return;
+      case "panic":
+        this.resetAtStart = this.playing = false;
+        this.dsp.panic();
+        this.offset = this.pcm.length;
+        if (this.pending) this.promote(this.pending, true);
+        return;
+      default:
+        if (batchActions.has(action)) {
+          this.liveEdit(command);
+          if (action !== "master" && action !== "fill") this.replan();
+        }
+    }
+  }
+
+  liveEdit(edit) {
+    this.applyEdit(edit);
+    if (edit[0] === "tempo") this.state.bpm = nativeBpm(edit[1]);
+    else if (edit[0] !== "master" && edit[0] !== "fill") {
+      const track = this.state.tracks[edit[1] | 0];
+      if (track) rememberTrack(track, edit);
+    }
+  }
+
+  replaceScore(queue, version, score) {
+    if (!integerIn(version, 1, Number.MAX_SAFE_INTEGER))
+      throw new RangeError("Invalid score version");
+    if (version <= this.latestVersion) return;
+    validateScore(score);
+    const next = {
+      version,
+      score,
+      applied: { applied: version },
+      ...scorePlan(this.state, score),
+    };
+    if (queue) {
+      for (const [track, { drums, edits }] of score.tracks.entries()) {
+        const pattern = edits.at(-1)[2];
+        this.writePattern(track, pattern, Number(drums));
+      }
+    }
+    this.latestVersion = version;
+    if (this.pending) this.notify({ discarded: this.pending.version });
+    if (queue && this.playing) this.pending = next;
+    else this.promote(next, queue);
+  }
+
+  replan() {
+    if (this.pending)
+      Object.assign(this.pending, scorePlan(this.state, this.pending.score));
+  }
+
+  promote(next, staged) {
+    for (let i = 0; i < next.edits.length; i++) {
+      const edit = next.edits[i];
+      if (!staged || edit[0] !== "pattern") this.applyEdit(edit);
+    }
+    if (staged && !this.dsp.commit_patterns())
+      throw new Error("SLOOP rejected staged sequence patterns");
+    this.state = next.state;
+    this.pending = undefined;
+    this.activeVersion = next.version;
+    this.notify(next.applied);
+  }
+
+  writePattern(track, pattern, drums) {
+    const { length, division, bytes } = pattern;
+    checkPattern(pattern);
+    this.records.set(bytes);
+    const count = bytes.length / 8;
+    const ok =
+      drums === undefined
+        ? this.dsp.pattern(track, length, division, count)
+        : this.dsp.stage_pattern(track, length, division, count, drums);
+    if (!ok) throw new Error("SLOOP rejected a sequence pattern");
+  }
+
+  applyEdit(command) {
+    const [action, a, b, c] = command;
+    switch (action) {
+      case "tempo":
+        this.dsp.tempo(a);
         break;
       case "fill":
         this.dsp.fill(Number(a));
@@ -297,18 +599,7 @@ export class Renderer {
         this.dsp.mixer(a, b.level / 100, b.pan / 100, Number(b.mute));
         break;
       case "pattern":
-        // A partial record would otherwise be truncated by the WASM i32 argument.
-        if (
-          !(b.bytes instanceof Uint8Array) ||
-          b.bytes.length % 8 !== 0 ||
-          b.bytes.length > this.records.length
-        ) {
-          throw new RangeError("Invalid sequence pattern bytes");
-        }
-        this.records.set(b.bytes);
-        if (!this.dsp.pattern(a, b.length, b.division, b.bytes.length / 8)) {
-          throw new Error("SLOOP rejected a sequence pattern");
-        }
+        this.writePattern(a, b);
         break;
       case "master":
         this.dsp.master(a / 2);
@@ -351,16 +642,6 @@ export class Renderer {
           throw new Error("Invalid Jacquard LFO");
         break;
       }
-      case "note":
-        this.dsp.note(a, b, c);
-        break;
-      case "hit":
-        this.dsp.hit(a, b, c);
-        break;
-      case "panic":
-        this.resetAtStart = false;
-        this.dsp.panic();
-        this.offset = this.pcm.length;
     }
   }
 
@@ -372,6 +653,13 @@ export class Renderer {
         if (this.resetAtStart) {
           this.loudness.reset();
           this.resetAtStart = false;
+        }
+        const next = this.pending;
+        if (next) {
+          // Without audio changes, keep the native block's event order intact.
+          if (!next.edits.length) {
+            if (this.dsp.bar_due()) this.promote(next, false);
+          } else if (this.dsp.split_bar()) this.promote(next, true);
         }
         this.dsp.render();
         this.minGain = Math.min(this.minGain, this.dsp.limiter());
@@ -458,16 +746,15 @@ if (typeof registerProcessor === "function") {
     constructor(options) {
       super();
       const { module, master } = options.processorOptions;
-      this.renderer = new Renderer(module, sampleRate, master);
+      this.renderer = new Renderer(module, sampleRate, master, (message) =>
+        this.port.postMessage(message),
+      );
       this.port.onmessage = ({ data }) => {
         if (this.failed) return;
         try {
           this.renderer.send(data);
         } catch (error) {
-          this.failed = true;
-          this.port.postMessage({
-            error: error instanceof Error ? error.message : String(error),
-          });
+          this.fail(error);
           return;
         }
         if (data[0] === "transport") {
@@ -478,12 +765,26 @@ if (typeof registerProcessor === "function") {
       };
     }
 
+    fail(error) {
+      this.failed = true;
+      this.port.postMessage({
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
     process(_inputs, outputs) {
       // Worklet outputs start silent. Do not deliver even buffered PCM after a failure.
       if (this.failed) return false;
       const [left, right] = outputs[0];
       const start = now();
-      this.renderer.render(left, right);
+      try {
+        this.renderer.render(left, right);
+      } catch (error) {
+        left.fill(0);
+        right.fill(0);
+        this.fail(error);
+        return false;
+      }
       const load = this.load.record(left.length, now() - start);
       if (!this.ready) {
         this.port.postMessage("ready");

@@ -172,7 +172,15 @@ test("Play reports native positions after render, and eight-byte events honor fi
   sloop.send("pattern", 6, pattern(1, 2));
   sloop.send("pattern", 7, pattern(7, 4));
   const { renderer } = sloop.processor;
-  assert.throws(() => renderer.send(["pattern", 0, pattern(0, 2)]), /rejected/);
+  for (const [length, division] of [
+    [0, 2],
+    [16.5, 2],
+    [16, 2.5],
+  ])
+    assert.throws(
+      () => renderer.send(["pattern", 0, pattern(length, division)]),
+      /rejected/,
+    );
   for (const length of [7, 9, 129 * 8]) {
     assert.throws(
       () =>
@@ -615,4 +623,302 @@ test("load accounting and silent loudness can run without an audio thread", () =
     integrated: -Infinity,
     truePeak: -Infinity,
   });
+});
+function replacement({ bpm = 240, slots = {} } = {}) {
+  return {
+    bpm,
+    tracks: Array.from({ length: 8 }, (_, track) => {
+      const {
+        drums = track === 7,
+        preset = drums ? 158 : 194,
+        sequence = pattern(16, 2),
+        mixer = { level: 70, pan: 0, mute: false },
+        overrides = [],
+        defaults = drums ? [] : [["sends", track, [0, 0, 0]]],
+      } = slots[track] ?? {};
+      return {
+        drums,
+        edits: [
+          ["preset", track, preset],
+          ...overrides,
+          ...(drums ? [["sends", track, [0, 0, 0]]] : []),
+          ["mixer", track, mixer],
+          ["pattern", track, sequence],
+        ],
+        defaults,
+      };
+    }),
+  };
+}
+
+const acks = (sloop) =>
+  sloop.messages.filter(
+    (message) => "applied" in Object(message) || "discarded" in Object(message),
+  );
+
+// Keep native behavior while recording selected calls and their exact order.
+function trace(sloop, ...names) {
+  const { renderer } = sloop.processor;
+  const native = renderer.dsp;
+  const calls = [];
+  const dsp = { ...native };
+  for (const name of names) {
+    dsp[name] = (...args) => {
+      calls.push([name, ...args]);
+      return native[name](...args);
+    };
+  }
+  renderer.dsp = dsp;
+  return calls;
+}
+
+// The first block that reaches the downbeat at 240 BPM starts at frame 44032.
+const beforeBar = 44032;
+
+test("only the latest queued score supplies the downbeat, after cached PCM drains", () => {
+  const actual = instrument();
+  const reference = instrument();
+  const old = replacement({
+    slots: { 0: { sequence: pattern(32, 2, [[1536, 96, 48, 100, 0]]) } },
+  });
+  const next = replacement({
+    slots: { 0: { sequence: pattern(16, 2, [[0, 96, 72, 100, 0]]) } },
+  });
+  const final = replacement({
+    slots: { 0: { sequence: pattern(32, 2, [[1536, 96, 72, 100, 0]]) } },
+  });
+  actual.send("queue", 1, old); // Stopped: apply immediately.
+  reference.send("replace", 1, final);
+  actual.send("transport", true);
+  reference.send("transport", true);
+  assert.deepEqual(
+    renderFrames(actual, beforeBar - 63),
+    renderFrames(reference, beforeBar - 63),
+  );
+
+  const calls = trace(
+    actual,
+    "stage_pattern",
+    "split_bar",
+    "commit_patterns",
+    "pattern",
+  );
+  actual.send("queue", 2, old);
+  actual.send("queue", 3, next);
+  actual.send("queue", 2, old); // Delayed older snapshot cannot replace pending 3.
+  assert.deepEqual(acks(actual), [{ applied: 1 }, { discarded: 2 }]);
+  assert.deepEqual(
+    calls.map(([name, track]) => [name, track]),
+    Array.from({ length: 16 }, (_, i) => ["stage_pattern", i % 8]),
+  );
+  calls.length = 0;
+  assert.deepEqual(actual.render(63), reference.render(63));
+  assert.deepEqual(calls, []);
+  const stereo = renderFrames(actual, 256);
+  assert.deepEqual(calls, [["split_bar"], ["commit_patterns"]]);
+  assert.deepEqual(stereo, renderFrames(reference, 256));
+  assert.ok(peak(stereo[0]) > 0);
+  assert.deepEqual(acks(actual).at(-1), { applied: 3 });
+});
+
+test("queued diff follows live edits, restoring touched factory fields without reloading", () => {
+  const sloop = instrument();
+  const lfo = ["lfo", 0, 1, [3, 123, 0, 0.0625, 1, 0]];
+  const envelope = ["modulate", 0, 2, [5, 0, 55, 0, 0.2, 1, 0.4, 0.5, 0]];
+  const factorySends = ["sends", 0, [0, 5, 0]];
+  const cutoff = ["param", 0, 4, 80];
+  const score = replacement({
+    slots: {
+      0: {
+        preset: 198,
+        overrides: [cutoff],
+        defaults: [lfo, envelope, factorySends, ["param", 0, 5, 12]],
+      },
+    },
+  });
+  const calls = trace(
+    sloop,
+    "preset",
+    "lfo",
+    "modulate",
+    "param",
+    "sends",
+    "mixer",
+    "tempo",
+  );
+  sloop.send("replace", 1, score);
+  assert.deepEqual(
+    calls.filter(([, track]) => track === 0).map(([action]) => action),
+    ["preset", "param", "mixer"],
+  );
+  sloop.send("transport", true);
+  sloop.send("queue", 2, score);
+  sloop.send("preset", 0, 198); // Even the same ID must reload in a live edit.
+  assert.deepEqual(calls.at(-1), ["preset", 0, 198]);
+  sloop.send("lfo", 0, 1, [1, 0, 127, -3, 2, 0]);
+  sloop.send(
+    "batch",
+    [
+      ["param", 0, 2, 50],
+      ["sends", 0, [127, 0, 0]],
+      cutoff,
+      ["mixer", 0, { level: 10, pan: 0, mute: false }],
+    ],
+    1,
+  );
+  calls.length = 0;
+  renderFrames(sloop, beforeBar + 64);
+  assert.deepEqual(calls, [
+    ["lfo", 0, 1, ...lfo[3]],
+    ["modulate", 0, 2, ...envelope[3]],
+    ["sends", 0, ...factorySends[2]],
+    ["mixer", 0, 0.7, 0, 0],
+  ]);
+  assert.deepEqual(acks(sloop), [{ applied: 1 }, { applied: 2 }]);
+});
+
+test("stale edits exempt master, fill and releases, but not note-ons or hits", () => {
+  const sloop = instrument();
+  const calls = trace(sloop, "master", "fill", "tempo", "note", "hit");
+  sloop.send("replace", 1, replacement());
+  sloop.send("note", 0, 60, 100, 1);
+  sloop.send("replace", 2, replacement());
+  assert.equal(sloop.processor.renderer.voices, 1);
+  calls.length = 0;
+  sloop.send(
+    "batch",
+    [
+      ["tempo", 60],
+      ["master", 0.5],
+      ["fill", true],
+    ],
+    1,
+  );
+  sloop.send("note", 0, 61, 100, 1);
+  sloop.send("hit", 7, 0, 100, 1);
+  sloop.send("note", 0, 60, 0, 1);
+  assert.deepEqual(calls, [
+    ["master", 0.25],
+    ["fill", 1],
+    ["note", 0, 60, 0],
+  ]);
+  sloop.send("batch", [["tempo", 120]], 2);
+  sloop.send("note", 0, 61, 100, 2);
+  sloop.send("hit", 7, 0, 100, 2);
+  assert.deepEqual(calls.slice(-3), [
+    ["tempo", 120],
+    ["note", 0, 61, 100],
+    ["hit", 7, 0, 100],
+  ]);
+});
+
+test("Stop and Panic promote after stopping; immediate replacement cancels the queue", () => {
+  const base = replacement();
+  const next = replacement({
+    slots: {
+      0: { drums: true, sequence: pattern(7, 2, [[0, 96, 0, 100, 0]]) },
+    },
+  });
+  for (const action of ["transport", "panic", "replace"]) {
+    const sloop = instrument();
+    sloop.send("replace", 1, base);
+    sloop.send("transport", true);
+    sloop.send("queue", 2, next);
+    const calls = trace(
+      sloop,
+      "transport",
+      "panic",
+      "preset",
+      "pattern",
+      "commit_patterns",
+    );
+    if (action === "replace") {
+      sloop.send(action, 3, next);
+      assert.deepEqual(calls, [
+        ["preset", 0, 158],
+        ["pattern", 0, 7, 2, 1],
+      ]);
+      assert.deepEqual(acks(sloop), [
+        { applied: 1 },
+        { discarded: 2 },
+        { applied: 3 },
+      ]);
+      calls.length = 0;
+      renderFrames(sloop, beforeBar + 128);
+      assert.deepEqual(calls, []);
+    } else {
+      if (action === "transport") sloop.send(action, false);
+      else sloop.send(action);
+      assert.deepEqual(calls, [
+        action === "transport" ? [action, 0] : [action],
+        ["preset", 0, 158],
+        ["commit_patterns"],
+      ]);
+      assert.deepEqual(acks(sloop), [{ applied: 1 }, { applied: 2 }]);
+      assert.deepEqual(
+        sloop.processor.renderer.positions(),
+        new Array(8).fill(-1),
+      );
+    }
+  }
+});
+
+test("a malformed staged pattern or a rejected render-time commit is fatal", () => {
+  for (const bytes of [new Uint8Array(7), new Uint8Array(8)]) {
+    const malformed = replacement({
+      slots: { 0: { sequence: { length: 16, division: 2, bytes } } },
+    });
+    const sloop = instrument();
+    sloop.send("queue", 1, malformed);
+    assert.match(sloop.messages.at(-1).error, /pattern/i);
+    assert.deepEqual(acks(sloop), []);
+  }
+  const sloop = instrument();
+  sloop.send("tempo", 240);
+  sloop.send("transport", true);
+  sloop.send(
+    "queue",
+    1,
+    replacement({
+      slots: { 0: { sequence: pattern(16, 2, [[0, 96, 72, 100, 0]]) } },
+    }),
+  );
+  const { renderer } = sloop.processor;
+  renderer.dsp = { ...renderer.dsp, commit_patterns: () => 0 };
+  renderFrames(sloop, beforeBar - 1);
+  const stereo = [
+    new Float32Array(128).fill(NaN),
+    new Float32Array(128).fill(NaN),
+  ];
+  assert.equal(sloop.processor.process([], [stereo]), false);
+  assert.deepEqual(stereo.map(peak), [0, 0]);
+  assert.match(sloop.messages.at(-1).error, /staged sequence patterns/);
+  assert.deepEqual(acks(sloop), []);
+});
+
+test("an unchanged queue acknowledges the bar without rewriting the active strip", () => {
+  const sloop = instrument();
+  const score = replacement({
+    slots: { 0: { sequence: pattern(7, 2, [[0, 500, 60, 100, 0]]) } },
+  });
+  sloop.send("replace", 1, score);
+  sloop.send("transport", true);
+  renderFrames(sloop, beforeBar);
+  const canPollBar = !!sloop.processor.renderer.dsp.bar_due;
+  const calls = trace(
+    sloop,
+    "preset",
+    "pattern",
+    "mixer",
+    "split_bar",
+    "commit_patterns",
+  );
+  sloop.send("queue", 2, structuredClone(score));
+  assert.deepEqual(acks(sloop), [{ applied: 1 }]);
+  sloop.render(64);
+  assert.deepEqual(acks(sloop), [{ applied: 1 }, { applied: 2 }]);
+  assert.deepEqual(
+    calls,
+    canPollBar ? [] : [["split_bar"], ["commit_patterns"]],
+  );
 });

@@ -54,7 +54,13 @@ typedef struct { uint8_t step, param, value; } seq_lock;                      /*
  * CHO DLY REV sends, the track's filter: 0..255 over 0..1, the filter -1..1) */
 enum { SEQ_LK_LEVEL = 48, SEQ_LK_PAN, SEQ_LK_CHO, SEQ_LK_DLY, SEQ_LK_REV, SEQ_LK_FILT, SEQ_LK_END };
 typedef struct { uint16_t n, steps; uint8_t nlock, pad; seq_ev ev[SEQ_PATEV]; seq_lock lk[SEQ_LOCKS]; } seq_pat;   /* events sorted by tick */
-typedef struct { uint8_t note, on; uint32_t end; } seq_play_note;              /* a note sounding: its end, absolute */
+typedef struct {
+    uint8_t note, on;
+    uint32_t end;
+#ifdef SLOOP_BROWSER
+    uint32_t global_end;                 /* exclusive-end threshold on the old grid */
+#endif
+} seq_play_note;              /* a note sounding: its end, absolute */
 
 typedef struct {
     seq_pat pat[SEQ_NPAT];
@@ -67,6 +73,9 @@ typedef struct {
     uint8_t swing;                       /* the track's own swing, added to the global one (0..100) */
     uint8_t div;                         /* how long a step is (SEQ_DIV_*): the track's own clock */
     uint8_t gate;                        /* its notes' length, % as written (10..200, 100 = as written) */
+#ifdef SLOOP_BROWSER
+    uint16_t keep_ends;                   /* sounding slots using global_end after a queued division change */
+#endif
 } seq_track;
 /* a track's step: 1/16 is the sequencer's grid; the others run the track's own ticks faster or slower */
 enum { SEQ_DIV_32, SEQ_DIV_16T, SEQ_DIV_16, SEQ_DIV_8T, SEQ_DIV_8, SEQ_DIV_4T, SEQ_DIV_4, SEQ_DIV_2, SEQ_DIV_BAR, SEQ_DIV_2BAR, SEQ_NDIV };
@@ -121,6 +130,10 @@ uint32_t seq_step_of(const seq_t *s, int trk);           /* the track's step now
 uint32_t seq_local(const seq_t *s, int trk, uint32_t tick);
 uint32_t seq_loop_ticks(const seq_t *s);                 /* (4.0.9) the longest track's pattern, in the sequencer's ticks */   /* a tick of the sequencer as the track's own tick */
 void seq_set_div(seq_t *s, int trk, int div);            /* playing: the track goes on from where it is */
+#ifdef SLOOP_BROWSER
+uint64_t seq_block_inc(const seq_t *s, uint32_t frames);
+void seq_set_div_keep_ends(seq_t *s, int trk, int div);
+#endif
 void seq_set_gate(seq_t *s, int trk, int gate);
 /* patterns */
 void seq_queue(seq_t *s, int trk, int pat);              /* trk < 0: every track; at the next change point */

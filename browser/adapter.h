@@ -34,3 +34,11 @@ int sends(int track, int chorus, int delay, int reverb);
 /* 128 records: tick LE16, length LE16, note, velocity, condition, 1. */
 uint8_t *pattern_buffer(void);
 int pattern(int track, int steps, int division, int count);
+/* Check for the next bar without changing dispatch order on a no-op swap. */
+int bar_due(void);
+/* Split the next playing block at the global bar; render consumes its remainder. */
+int split_bar(void);
+/* Stage against the future kind (0 synth, 1 drums). Commit all eight after
+ * installing the final sounds, without releasing sequenced notes. */
+int stage_pattern(int track, int steps, int division, int count, int drums);
+int commit_patterns(void);

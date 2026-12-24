@@ -56,12 +56,12 @@ Send `["batch", commands]` to apply validated main-thread edits in order in
 one port callback, without rendering between commands. The allowed edits are
 `tempo`, `fill`, `master`, `preset`, `sends`, `mixer`, `param`, `lfo`,
 `modulate` and `pattern`. Batches cannot contain live input, transport,
-`panic`, `resetLoudness` or another batch. There is no staging, bar alignment,
-acknowledgement or rollback.
+`panic`, `resetLoudness` or another batch. Live batches are not staged and
+do not roll back or receive an acknowledgement.
 
-If a renderer command throws (inside or outside a batch), the processor sends
-`{ error: string }`, ignores later messages and stops rendering rather than
-playing partially applied edits. The host should dispose of the failed node.
+If a renderer command throws (including during a render-time swap), the
+processor sends `{ error: string }`, ignores later messages and stops
+rendering rather than playing partially applied edits. The host should dispose of the failed node.
 
 Synth presets supply their own sends; only send edited values afterwards.
 Kit loads retain the previous sends. To start a kit dry, follow its preset
@@ -70,6 +70,42 @@ with `["sends", track, [0, 0, 0]]`.
 Jacquard supports one source per target: Scan (1), Bend (2), Ripple (3),
 Cut (4) and Res (5). A `param` write clears that target's motion. Presets
 restore their own routes.
+
+### Whole-score replacement
+
+Send `["queue", version, score]` for the next global 4/4 bar, or
+`["replace", version, score]` to apply immediately without restarting transport.
+Versions are positive, increasing safe integers; the initial active version
+is 0 and older or repeated score messages are ignored. Only one score can
+wait: a newer queue or immediate replacement reports `{ discarded: version }`
+for the superseded score. The port reports `{ applied: version }` when a score
+takes effect. With transport stopped, a queue applies immediately; Stop and
+Panic also promote a waiting score without restarting.
+
+`score` is `{ bpm, tracks }` with eight ordered tracks. Each track is
+`{ drums, edits, defaults }`. `edits` starts with `preset`, then includes only
+parameter overrides (`param`, `lfo`, `modulate`) and any overridden `sends`
+(always include sends for kits), and ends with `mixer` followed by `pattern`.
+`defaults` contains the remaining factory parameter descriptions and default
+sends when omitted from `edits`. These undo intervening edits to unchanged
+presets, not replace factory values after a preset load. Master and fill are
+live-only and are never part of a score.
+
+The worklet stages all eight patterns on receipt and updates its diff as live
+edits arrive. It checks the bar before each native block refill, not while
+consuming cached PCM. At the crossing, it advances the old sequencer up to
+the bar, applies the precomputed strip changes, commits the new patterns
+together, then advances the rest of the block. Track phase and held notes
+survive on unchanged sounds; a changed preset cuts that slot's voices.
+Immediate replacement uses the ordinary pattern loader, which can release
+sequenced notes.
+
+Append the active score version to live batches, notes and hits to protect
+against races: `["batch", edits, baseVersion]`,
+`["note", track, midi, velocity, baseVersion]` or
+`["hit", track, lane, velocity, baseVersion]`. A mismatch drops score edits
+and new triggers, but not master, fill or note-offs. Transport and Panic are
+unversioned. Commands without a version still work as before.
 
 ### LFOs
 

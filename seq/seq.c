@@ -526,8 +526,26 @@ SEQ_COLD void seq_set_div(seq_t *s, int trk, int div)
     k->div = (uint8_t)div;
     k->origin = local_of(k, og);
     for (int i = 0; i < 16; i++) k->sounding[i].end = local_of(k, se[i]);
+#ifdef SLOOP_BROWSER
+    k->keep_ends = 0;
+#endif
     for (int i = 0; i < 8; i++) k->rat[i].at = local_of(k, ra[i] > now ? ra[i] : now);
 }
+#ifdef SLOOP_BROWSER
+void seq_set_div_keep_ends(seq_t *s, int trk, int div)
+{
+    seq_track *k = &s->t[trk];
+    uint16_t keep = 0;
+    for (int i = 0; i < 16; i++) if (k->sounding[i].on) {
+        uint16_t bit = (uint16_t)(1u << i);
+        /* play_range releases at floor(global * num / den) > end, not >= end. */
+        if (!(k->keep_ends & bit)) k->sounding[i].global_end = global_of(k, k->sounding[i].end + 1u);
+        keep |= bit;
+    }
+    seq_set_div(s, trk, div);
+    k->keep_ends = keep;
+}
+#endif
 void seq_set_gate(seq_t *s, int trk, int gate) { s->t[trk].gate = (uint8_t)(gate < 10 ? 10 : gate > 200 ? 200 : gate); }
 void seq_set_swing(seq_t *s, int trk, int swing)
 {
@@ -539,6 +557,9 @@ void seq_set_swing(seq_t *s, int trk, int swing)
 static void all_off(seq_t *s, int trk)
 {
     seq_track *k = &s->t[trk];
+#ifdef SLOOP_BROWSER
+    k->keep_ends = 0;
+#endif
     for (int i = 0; i < 16; i++) if (k->sounding[i].on) { k->sounding[i].on = 0; if (s->note_off) s->note_off(s, trk, k->sounding[i].note); }
     for (int i = 0; i < 8; i++) k->rat[i].on = 0;
     if (k->lock_step >= 0) { k->lock_step = -1; if (s->locks) s->locks(s, trk, 0, 0); }
@@ -621,6 +642,9 @@ static void start_note(seq_t *s, int trk, int note, int vel, uint32_t t, uint32_
     for (int j = 0; j < 16; j++) if (!k->sounding[j].on) { slot = j; break; }
     if (k->sounding[slot].on && s->note_off) s->note_off(s, trk, k->sounding[slot].note);   /* 16 at once: the first goes */
     k->sounding[slot].on = 1; k->sounding[slot].note = (uint8_t)note; k->sounding[slot].end = t + (len ? len : 1);
+#ifdef SLOOP_BROWSER
+    k->keep_ends &= (uint16_t)~(1u << slot);
+#endif
     if (s->note_on) s->note_on(s, trk, note, vel);
 }
 /* SLIDE: a note goes on until the next note of the pattern starts (and a little past it: the two touch); the note
@@ -656,6 +680,9 @@ static void play_range(seq_t *s, int trk, uint32_t a, uint32_t b)
     /* the ends first: a note played again on the tick where its last one ends is ended, then started */
     for (int i = 0; i < 16; i++)
         if (k->sounding[i].on && (int32_t)(k->sounding[i].end - b) < 0) {
+#ifdef SLOOP_BROWSER
+            if (k->keep_ends & (1u << i)) continue;
+#endif
             k->sounding[i].on = 0; if (s->note_off) s->note_off(s, trk, k->sounding[i].note);
         }
     /* the locks of the step playing now: applied when it starts, the sound's own values back after it */
@@ -833,10 +860,17 @@ static void song_bar(seq_t *s, uint32_t bar)
     }
 }
 
+#ifndef SLOOP_BROWSER
+static
+#endif
+uint64_t seq_block_inc(const seq_t *s, uint32_t frames)
+{
+    return (uint64_t)(uint32_t)(tick_per_frame(s) * 65536.0f + 0.5f) * frames;
+}
 void seq_advance(seq_t *s, uint32_t frames)
 {
     if (!s->playing) return;
-    seq_advance_by(s, (uint64_t)(uint32_t)(tick_per_frame(s) * 65536.0f + 0.5f) * frames);   /* (32 bits: under 2^32 at any tempo, and no soft double) */
+    seq_advance_by(s, seq_block_inc(s, frames));
 }
 void seq_advance_by(seq_t *s, uint64_t inc)
 {
@@ -850,6 +884,16 @@ void seq_advance_by(seq_t *s, uint64_t inc)
     for (int t = 0; t < SEQ_NTRK; t++) {
         seq_track *k = &s->t[t];
         uint32_t x = local_of(k, a), lb = local_of(k, b);
+#ifdef SLOOP_BROWSER
+        /* A preserved deadline can fall between new local ticks. Visit only marked slots. */
+        for (unsigned keep = k->keep_ends; keep; keep &= keep - 1u) {
+            int i = __builtin_ctz(keep);
+            seq_play_note *n = &k->sounding[i];
+            if (n->on && (int32_t)(n->global_end - b) > 0) continue;
+            k->keep_ends &= (uint16_t)~(1u << i);
+            if (n->on) { n->on = 0; if (s->note_off) s->note_off(s, t, n->note); }
+        }
+#endif
         while (x < lb) {
             uint32_t y = lb;
             if (k->next != SEQ_NONE) {
