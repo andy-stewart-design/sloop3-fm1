@@ -562,6 +562,27 @@ test("a same-kind preset or kit change cancels outstanding ratchet attacks", () 
   }
 });
 
+for (const bpm of [40, 90, 120]) {
+  test(`step-zero locks affect the first block of Play at ${bpm} BPM`, () => {
+    const before = instrument(bpm);
+    const after = instrument(bpm);
+    const track = 6;
+    const locked = { length: 1, locks: [[0, 15, 32]] }; // Trim −32 on a rest.
+    for (const dsp of [before, after]) {
+      dsp.preset(track, 194);
+      dsp.note(track, 60, 80);
+      render(dsp, 20); // A live key is already sounding before the clock starts.
+    }
+    assert.equal(write(before, track, locked), 1);
+    before.transport(1);
+    after.transport(1);
+    assert.equal(write(after, track, locked), 1);
+    assert.ok(
+      compare(before, after, 4, `lock before vs after Play at ${bpm} BPM`),
+    );
+  });
+}
+
 test("a staged lock on a rest reconciles mid-step and live removal restores the latest assignment", () => {
   const dsp = instrument(240);
   dsp.preset(0, 194);

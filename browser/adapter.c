@@ -212,6 +212,10 @@ void transport(int on)
     split_pending = 0;
     if (on) mod_play();
     seq_play(&sequencer, on != 0);
+    /* Step zero is active even if the first render advances less than one tick. */
+    if (on) {
+        for (int track = 0; track < SEQ_NTRK; ++track) reconcile_locks(track);
+    }
     sound.playing = (uint8_t)sequencer.playing;
     sound.bar = 0;
     sound.grid = on ? 0.0f : -1.0f;
