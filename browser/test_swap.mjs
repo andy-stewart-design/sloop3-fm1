@@ -491,6 +491,26 @@ test("staging is copied and validated against the future kind, and stopped commi
   );
 });
 
+test("a pending 1/32 repeat retriggers after an earlier note in the same global tick", () => {
+  const actual = instrument(120);
+  const reference = instrument(120);
+  const fresh = [50, 144, 60, 120];
+  // At 1/32 the scheduler sees both ticks 50 and 51 in one advance.
+  // Spell out the two attacks (48 ticks apart, 3/4 gates) as a PCM oracle.
+  for (const dsp of [actual, reference]) {
+    dsp.preset(0, 194);
+    dsp.param(0, 11, 0);
+    const events =
+      dsp === actual
+        ? [[3, 96, 60, 80, 0, 2], fresh]
+        : [[3, 36, 60, 80], fresh, [51, 36, 60, 70]];
+    assert.equal(write(dsp, 0, { div: 0, events }), 1);
+    dsp.transport(1);
+  }
+  assert.ok(compare(actual, reference, 96, "repeat velocity and gate"));
+  assert.equal(actual.voices(), 0);
+});
+
 test("pending repeats of an accented event keep their PCM through removal, division and tempo changes", () => {
   const actual = instrument(120);
   const reference = instrument(120);

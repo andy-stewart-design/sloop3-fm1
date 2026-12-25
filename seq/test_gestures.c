@@ -47,10 +47,14 @@ static void to(uint32_t tick)
 {
     while (s.tick < tick) seq_advance_by(&s, 1u << 16);
 }
+static void put_event(int at, int len, int note, int vel, int flags, int cond)
+{
+    uint8_t data[] = {at & 255, at >> 8, len & 255, len >> 8, note, vel, cond, flags};
+    assert(seq_pat_put2(&s, 0, 0, seq_count(&s, 0), 16, data, 1, 8) > 0);
+}
 static void put(int at, int note, int flags, int cond)
 {
-    uint8_t data[] = {at & 255, at >> 8, 96, 0, note, 80, cond, flags};
-    assert(seq_pat_put2(&s, 0, 0, seq_count(&s, 0), 16, data, 1, 8) > 0);
+    put_event(at, 96, note, 80, flags, cond);
 }
 static void ratchet(void)
 {
@@ -93,6 +97,63 @@ static void ratchet_across_bar(void)
     assert(ons == 2 && events[1].tick == SEQ_BAR + 16);
     seq_advance(&s, 50);
     assert(ons == 4 && releases == 4);
+}
+static void expect_on(int i, uint32_t tick, int vel)
+{
+    assert(i < ons && events[i].tick == tick && events[i].note == 60 && events[i].vel == vel);
+}
+static void ratchet_retrigger_order(void)
+{
+    const struct { int launch, fresh, div, first_vel, last_vel; uint32_t end; } cases[] = {
+        {3, 50, SEQ_DIV_32, 120, 70, 43}, /* fresh 50, then repeat 51 */
+        {2, 51, SEQ_DIV_32, 70, 120, 97}, /* repeat 50, then fresh 51 */
+        {3, 51, SEQ_DIV_32, 70, 120, 97}, /* both at 51: repeat before fresh */
+        {3, 25, SEQ_DIV_16, 120, 70, 43}, /* 25/1 precedes 51/2 after edit */
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        play();
+        seq_set_div_keep_ends(&s, 0, SEQ_DIV_32);
+        put(cases[i].launch, 60, 2, SEQ_ALWAYS);
+        to(2);
+        assert(ons == 1);
+        expect_on(0, 1, 80);
+        if (cases[i].div != SEQ_DIV_32) {
+            seq_clear(&s, 0);
+            seq_set_div_keep_ends(&s, 0, cases[i].div);
+        }
+        put_event(cases[i].fresh, 144, 60, 120, 1, SEQ_ALWAYS);
+        to(25);
+        assert(ons == 1 && releases == 1 && owner == -1);
+        to(26);
+        assert(ons == 3 && releases == 2 && offs[1] == 25 && owner == 60);
+        expect_on(1, 25, cases[i].first_vel);
+        expect_on(2, 25, cases[i].last_vel);
+        to(cases[i].end);
+        assert(releases == 2 && owner == 60);
+        to(cases[i].end + 1);
+        assert(ons == 3 && releases == 3 && offs[2] == cases[i].end && owner == -1);
+    }
+}
+static void ratchet_chain_order(void)
+{
+    play();
+    seq_set_div_keep_ends(&s, 0, SEQ_DIV_32);
+    put(3, 60, 2, SEQ_ALWAYS);                              /* first slot, repeat at 51 */
+    put_event(26, 96, 60, 96, 4, SEQ_ALWAYS);              /* next slot, repeat at 50 */
+    to(25);
+    assert(ons == 2);
+    expect_on(0, 1, 80);
+    expect_on(1, 13, 96);
+    to(26);
+    assert(ons == 4 && releases == 3 && offs[2] == 25 && owner == 60);
+    expect_on(2, 25, 84);
+    expect_on(3, 25, 70);
+    to(58);
+    assert(ons == 6 && releases == 5 && owner == 60);
+    expect_on(4, 37, 72);
+    expect_on(5, 49, 60);
+    to(59);
+    assert(ons == 6 && releases == 6 && offs[5] == 58 && owner == -1);
 }
 static void early_step_zero(void)
 {
@@ -199,6 +260,8 @@ int main(void)
 {
     ratchet();
     ratchet_across_bar();
+    ratchet_retrigger_order();
+    ratchet_chain_order();
     early_step_zero();
     cancel();
     slide();

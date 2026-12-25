@@ -889,6 +889,33 @@ static void browser_events(seq_t *s, int trk, uint32_t a, uint32_t b)
     }
 }
 
+/* The rounded deadline decides which global tick dispatches a hit, not its
+ * order within that tick. Sixths represent every DIV_DEN / DIV_NUM exactly. */
+static uint64_t onset_time(int div, uint32_t local)
+{
+    return (uint64_t)local * DIV_DEN[div] * 6u / DIV_NUM[div];
+}
+
+static uint64_t due_time(const seq_ratchet *r, uint32_t until)
+{
+    if (!r->on || (int32_t)(r->at - until) > 0) return UINT64_MAX;
+    return onset_time(r->div, r->local);
+}
+
+static void browser_repeat(seq_t *s, int trk, seq_ratchet *r)
+{
+    int vel = r->vel * (8 - r->hit) / 8;
+    uint32_t end = global_at(r->div, r->local + r->len + 1u);
+    if (++r->hit == r->count) {
+        r->on = 0;
+        if ((int32_t)(r->slide_end - end) > 0 && r->slide_end) end = r->slide_end;
+    } else {
+        r->local += r->gap;
+        r->at = global_at(r->div, r->local + 1u);
+    }
+    browser_on(s, trk, r->note, vel ? vel : 1, r->flags, end);
+}
+
 /* Keep the old lattice's onset/release thresholds even when no tick on the new lattice is due. */
 static void browser_tick(seq_t *s, int trk, uint32_t g)
 {
@@ -904,26 +931,30 @@ static void browser_tick(seq_t *s, int trk, uint32_t g)
     }
     step_locks(s, trk, a);
     if (k->mute) return;
-    for (unsigned i = 0; i < k->rat_used; i++) {
-        seq_ratchet *r = &k->rat[i];
-        if (!r->on || (int32_t)(r->at - (g + 1u)) > 0) continue;
-        int vel = r->vel * (8 - r->hit) / 8;
-        uint32_t end = global_at(r->div, r->local + r->len + 1u);
-        if (++r->hit == r->count) {
-            r->on = 0;
-            if ((int32_t)(r->slide_end - end) > 0 && r->slide_end) end = r->slide_end;
-        } else {
-            r->local += r->gap;
-            r->at = global_at(r->div, r->local + 1u);
+    /* Merge onsets without sorting or allocating. Each pass drains one
+     * distinct repeat time, even if many chains are due. Use each chain's
+     * launch division: the current grid may have changed or not ticked. */
+    uint32_t x = a;
+    for (;;) {
+        uint64_t next = UINT64_MAX;
+        for (unsigned i = 0; i < k->rat_used; i++) {
+            uint64_t time = due_time(&k->rat[i], g + 1u);
+            if (time < next) next = time;
         }
-        browser_on(s, trk, r->note, vel ? vel : 1, r->flags, end);
+        /* On exact ties, repeats retain slot order and authored notes win
+         * the retrigger, as before. */
+        while (x != b && (next == UINT64_MAX || onset_time(k->div, x) < next)) {
+            if (x != a) step_locks(s, trk, x);
+            browser_events(s, trk, x, x + 1u);
+            x++;
+        }
+        if (next == UINT64_MAX) break;
+        for (unsigned i = 0; i < k->rat_used; i++) {
+            seq_ratchet *r = &k->rat[i];
+            if (due_time(r, g + 1u) == next) browser_repeat(s, trk, r);
+        }
     }
     while (k->rat_used && !k->rat[k->rat_used - 1].on) k->rat_used--;
-    /* The fastest clock can cross two local ticks at once; keep their onsets in order. */
-    for (uint32_t x = a; x != b; x++) {
-        if (x != a) step_locks(s, trk, x);
-        browser_events(s, trk, x, x + 1u);
-    }
 }
 #endif
 
