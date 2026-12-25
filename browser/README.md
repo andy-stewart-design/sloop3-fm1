@@ -167,6 +167,11 @@ Sequenced swing delays odd steps on straight divisions by up to 48 local ticks;
 triplet divisions ignore it. A launched ratchet keeps its original timing even
 if later edits change the swing, division or source event.
 
+Each track has **384 pending ratchet chains**. Dense replacements can fill the
+pool because earlier chains keep playing. If no slot is free, the new event
+still fires once, but none of its repeats are scheduled. Already scheduled
+chains are not evicted. A completed or cancelled chain frees its slot.
+
 `locks` is a Uint8Array of up to 32 three-byte records `[step, id, offset]`,
 strictly sorted by step and then control ID, without duplicates. Step indices
 are zero-based and must be within the visible loop. The offset is the integer

@@ -543,6 +543,48 @@ test("pending repeats of an accented event keep their PCM through removal, divis
   assert.equal(actual.voices(), 0);
 });
 
+test("a ratchet added to a full pool sounds like a single attack", () => {
+  const actual = instrument(240);
+  const reference = instrument(240);
+  const grid = { div: 9, swing: 100 }; // 48 local ticks per bar.
+  const batch = (tick) => ({
+    ...grid,
+    length: 1,
+    events: Array.from({ length: 128 }, (_, pitch) => [
+      tick,
+      1,
+      pitch,
+      80,
+      0,
+      4,
+    ]),
+  });
+  for (const dsp of [actual, reference]) {
+    dsp.preset(0, 194);
+    dsp.param(0, 11, 0);
+    // Three batches start at local ticks 47, 95 and 143. With full swing
+    // their chains last 108 ticks, so all 384 slots are busy at tick 145.
+    assert.equal(write(dsp, 0, batch(47)), 1);
+    dsp.transport(1);
+    const last = {
+      ...grid,
+      length: 4,
+      events: [[145, 1, 60, 80, 0, dsp === actual ? 4 : 1]],
+    };
+    let rendered = 0;
+    for (const [i, pattern] of [batch(95), batch(47), last].entries()) {
+      stage(dsp, { 0: pattern });
+      const before = crossing(240, i + 1) - 1;
+      render(dsp, before - rendered);
+      split(dsp, "install the next batch on the bar");
+      assert.equal(dsp.commit_patterns(), 1);
+      rendered = before;
+    }
+  }
+  // Include every pending attack and all three would-be repeats through tick 253.
+  assert.ok(compare(actual, reference, crossing(240, 3), "full ratchet pool"));
+});
+
 test("a same-kind preset or kit change cancels outstanding ratchet attacks", () => {
   for (const [track, initial, next, pitch] of [
     [0, 194, 0, 60],

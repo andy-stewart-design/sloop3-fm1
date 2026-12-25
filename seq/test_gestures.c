@@ -155,6 +155,38 @@ static void ratchet_chain_order(void)
     to(59);
     assert(ons == 6 && releases == 6 && offs[5] == 58 && owner == -1);
 }
+static void ratchet_capacity(void)
+{
+    play();
+    /* Three live edits within a single step fill the pool before any repeat. */
+    for (int batch = 0; batch < 3; batch++) {
+        seq_clear(&s, 0);
+        for (int note = 0; note < SEQ_PATEV; note++) put(batch, note, 4, SEQ_ALWAYS);
+        to(batch + 1);
+    }
+    assert(ons == 384);
+    seq_clear(&s, 0);
+    put_event(3, 1, 60, 120, 4, SEQ_ALWAYS);
+    put_event(4, 1, 60, 110, 1, SEQ_ALWAYS);
+    to(5);
+    expect_on(384, 3, 120); /* first attack survives even when its chain cannot fit */
+    expect_on(385, 4, 110); /* an ordinary note needs no chain */
+    assert(ons == 386);
+
+    seq_clear(&s, 0);
+    for (int hit = 1; hit <= 3; hit++) {
+        ons = releases = 0;
+        to(hit * 24 + 4);
+        assert(ons == 384);
+        for (int i = 0; i < ons; i++) assert(events[i].vel == 80 - hit * 10);
+    }
+    /* Completed gestures free their slots for new chains. */
+    ons = releases = 0;
+    put(80, 60, 2, SEQ_ALWAYS);
+    to(129);
+    assert(ons == 2);
+    expect_on(1, 128, 70);
+}
 static void early_step_zero(void)
 {
     play();
@@ -262,6 +294,7 @@ int main(void)
     ratchet_across_bar();
     ratchet_retrigger_order();
     ratchet_chain_order();
+    ratchet_capacity();
     early_step_zero();
     cancel();
     slide();
