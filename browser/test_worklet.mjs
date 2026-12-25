@@ -79,12 +79,14 @@ function renderFrames(sloop, frames) {
 function pattern(length, division, events = []) {
   const bytes = new Uint8Array(8 * events.length);
   const records = new DataView(bytes.buffer);
-  events.forEach(([tick, duration, note, velocity, condition], i) => {
-    const at = 8 * i;
-    records.setUint16(at, tick, true);
-    records.setUint16(at + 2, duration, true);
-    bytes.set([note, velocity, condition, 1], at + 4);
-  });
+  events.forEach(
+    ([tick, duration, note, velocity, condition, flags = 1], i) => {
+      const at = 8 * i;
+      records.setUint16(at, tick, true);
+      records.setUint16(at + 2, duration, true);
+      bytes.set([note, velocity, condition, flags], at + 4);
+    },
+  );
   return { length, division, bytes };
 }
 
@@ -836,7 +838,7 @@ test("Stop and Panic promote after stopping; immediate replacement cancels the q
       sloop.send(action, 3, next);
       assert.deepEqual(calls, [
         ["preset", 0, 158],
-        ["pattern", 0, 7, 2, 1],
+        ["pattern", 0, 7, 2, 1, 0, 0],
       ]);
       assert.deepEqual(acks(sloop), [
         { applied: 1 },
@@ -896,6 +898,33 @@ test("a malformed staged pattern or a rejected render-time commit is fatal", () 
   assert.deepEqual(acks(sloop), []);
 });
 
+test("replacement rejects out-of-range future preset locks before staging or applying edits", () => {
+  const sloop = instrument();
+  const { renderer } = sloop.processor;
+  const calls = trace(sloop, "stage_pattern", "tempo", "preset", "mixer");
+  const lockedScore = (value) =>
+    replacement({
+      bpm: 180,
+      slots: {
+        7: {
+          drums: false,
+          sequence: { ...pattern(16, 2), locks: Uint8Array.of(0, 8, value) },
+        },
+      },
+    });
+  renderer.send(["transport", true]);
+  // Track 7 is currently a kit; the lock is valid for its future synth preset.
+  renderer.send(["queue", 1, lockedScore(127)]);
+  calls.length = 0;
+  for (const action of ["queue", "replace"]) {
+    assert.throws(() => renderer.send([action, 2, lockedScore(255)]), /lock/i);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(acks(sloop), []);
+  }
+  renderer.send(["transport", false]);
+  assert.deepEqual(acks(sloop), [{ applied: 1 }]);
+});
+
 test("an unchanged queue acknowledges the bar without rewriting the active strip", () => {
   const sloop = instrument();
   const score = replacement({
@@ -921,4 +950,111 @@ test("an unchanged queue acknowledges the bar without rewriting the active strip
     calls,
     canPollBar ? [] : [["split_bar"], ["commit_patterns"]],
   );
+});
+
+test("queued swing and lock-only changes replan against live edits", () => {
+  const sloop = instrument();
+  const sequence = pattern(1, 9);
+  const locked = { ...sequence, swing: 30, locks: Uint8Array.of(0, 49, 0) };
+  const score = {
+    ...replacement({ slots: { 0: { sequence: locked } } }),
+    swing: 42,
+  };
+  sloop.send("replace", 1, score);
+  sloop.send("transport", true);
+  const calls = trace(
+    sloop,
+    "swing",
+    "pattern",
+    "stage_pattern",
+    "split_bar",
+    "commit_patterns",
+    "preset",
+  );
+  sloop.send("queue", 2, structuredClone(score));
+  assert.deepEqual(calls[0], ["stage_pattern", 0, 1, 9, 0, 0, 30, 1]);
+  calls.length = 0;
+  sloop.send(
+    "batch",
+    [
+      ["swing", 10],
+      ["pattern", 0, sequence],
+    ],
+    1,
+  );
+  assert.deepEqual(calls, [
+    ["swing", 10],
+    ["pattern", 0, 1, 9, 0, 0, 0],
+  ]);
+  renderFrames(sloop, beforeBar);
+  assert.deepEqual(acks(sloop), [{ applied: 1 }]);
+  calls.length = 0;
+  sloop.render(64);
+  assert.deepEqual(calls, [["split_bar"], ["swing", 42], ["commit_patterns"]]);
+  assert.deepEqual(acks(sloop).at(-1), { applied: 2 });
+  calls.length = 0;
+  sloop.send("replace", 3, {
+    ...replacement({ slots: { 0: { sequence: { ...sequence, swing: 30 } } } }),
+    swing: 42,
+  });
+  assert.deepEqual(calls, [["pattern", 0, 1, 9, 0, 30, 0]]);
+  calls.length = 0;
+  sloop.send("replace", 4, replacement({ slots: { 0: { sequence } } }));
+  assert.deepEqual(calls, [
+    ["swing", 0],
+    ["pattern", 0, 1, 9, 0, 0, 0],
+  ]);
+});
+
+test("reject invalid swing, lock records and gesture bits on the wire", () => {
+  const renderer = new Renderer(module, rate);
+  const sequence = pattern(1, 2);
+  for (const value of [null, 0.5, -1, 101]) {
+    assert.throws(() => renderer.send(["swing", value]), /swing/i);
+    assert.throws(
+      () => renderer.send(["pattern", 0, { ...sequence, swing: value }]),
+      /swing/i,
+    );
+    assert.throws(
+      () => renderer.send(["queue", 1, { ...replacement(), swing: value }]),
+      /replacement score/,
+    );
+  }
+  for (const locks of [
+    null,
+    [0, 48, 60],
+    new Uint8Array(2),
+    new Uint8Array(99),
+    Uint8Array.of(1, 48, 60),
+    Uint8Array.of(0, 48, 128),
+    Uint8Array.of(0, 12, 64),
+    Uint8Array.of(0, 48, 60, 0, 48, 60),
+  ]) {
+    assert.throws(
+      () => renderer.send(["pattern", 0, { ...sequence, locks }]),
+      /lock/i,
+    );
+  }
+  for (const [track, flags] of [
+    [0, 0],
+    [0, 5],
+    [0, 65],
+    [7, 17],
+  ]) {
+    assert.throws(
+      () =>
+        renderer.send([
+          "pattern",
+          track,
+          pattern(1, 2, [[0, 96, 0, 100, 0, flags]]),
+        ]),
+      /pattern/i,
+    );
+  }
+  for (const track of [0, 7])
+    renderer.send([
+      "pattern",
+      track,
+      pattern(1, 2, [[0, 96, 0, 100, 0, 2 | 32]]),
+    ]);
 });

@@ -56,11 +56,20 @@ enum { SEQ_LK_LEVEL = 48, SEQ_LK_PAN, SEQ_LK_CHO, SEQ_LK_DLY, SEQ_LK_REV, SEQ_LK
 typedef struct { uint16_t n, steps; uint8_t nlock, pad; seq_ev ev[SEQ_PATEV]; seq_lock lk[SEQ_LOCKS]; } seq_pat;   /* events sorted by tick */
 typedef struct {
     uint8_t note, on;
-    uint32_t end;
 #ifdef SLOOP_BROWSER
-    uint32_t global_end;                 /* exclusive-end threshold on the old grid */
+    uint32_t global_end;                 /* release threshold in sequencer ticks */
+#else
+    uint32_t end;
 #endif
 } seq_play_note;              /* a note sounding: its end, absolute */
+
+#ifdef SLOOP_BROWSER
+typedef struct {
+    uint32_t at, local, slide_end;
+    uint16_t len;
+    uint8_t on, note, vel, flags, div, gap, hit, count;
+} seq_ratchet;
+#endif
 
 typedef struct {
     seq_pat pat[SEQ_NPAT];
@@ -68,14 +77,20 @@ typedef struct {
     uint8_t mute, quant;                 /* quant: 0..100 % of the way to the grid */
     uint32_t origin;                     /* the absolute tick where the current pattern's loop started */
     seq_play_note sounding[16];
+#ifdef SLOOP_BROWSER
+    /* One slot per triggered gesture, independent of subsequent pattern edits. */
+    seq_ratchet rat[3 * SEQ_PATEV];
+    uint16_t rat_used;                   /* high-water mark; cleared slots can be reused */
+    uint8_t empty_lock_step;             /* last scanned unlocked step, plus 1 (0 unknown) */
+    uint8_t slide_slot;                  /* last sequenced onset if slide-marked: slot + 1 */
+    uint8_t slide_source;                /* previous candidate inside note_on: MIDI + 1 */
+#else
     struct { uint8_t on, note, vel; uint16_t len; uint32_t at; } rat[8];   /* the ratchets' hits still to come */
+#endif
     int16_t lock_step;                   /* the step whose locks are applied, -1 none */
     uint8_t swing;                       /* the track's own swing, added to the global one (0..100) */
     uint8_t div;                         /* how long a step is (SEQ_DIV_*): the track's own clock */
     uint8_t gate;                        /* its notes' length, % as written (10..200, 100 = as written) */
-#ifdef SLOOP_BROWSER
-    uint16_t keep_ends;                   /* sounding slots using global_end after a queued division change */
-#endif
 } seq_track;
 /* a track's step: 1/16 is the sequencer's grid; the others run the track's own ticks faster or slower */
 enum { SEQ_DIV_32, SEQ_DIV_16T, SEQ_DIV_16, SEQ_DIV_8T, SEQ_DIV_8, SEQ_DIV_4T, SEQ_DIV_4, SEQ_DIV_2, SEQ_DIV_BAR, SEQ_DIV_2BAR, SEQ_NDIV };
@@ -110,6 +125,10 @@ typedef struct seq {
     uint8_t rec_free;                    /* (3.4.2) what seq_key records now is SEQ_FREE (the arp, a roll) */
     void (*note_on)(struct seq *, int trk, int note, int vel);
     void (*note_off)(struct seq *, int trk, int note);
+#ifdef SLOOP_BROWSER
+    /* Optional: check voice ownership after note_on before updating slide intent. */
+    int (*owns_note)(struct seq *, int track, int note);
+#endif
     /* the locks of the step now playing on a track (n = 0: back to the sound's own values) */
     void (*locks)(struct seq *, int trk, const seq_lock *lk, int n);
     /* (3.4.2) a track's pattern changed while playing, before the new pattern's first notes (its sound follows) */
@@ -133,6 +152,7 @@ void seq_set_div(seq_t *s, int trk, int div);            /* playing: the track g
 #ifdef SLOOP_BROWSER
 uint64_t seq_block_inc(const seq_t *s, uint32_t frames);
 void seq_set_div_keep_ends(seq_t *s, int trk, int div);
+int seq_slide_source(const seq_t *s, int trk);          /* inside note_on: candidate MIDI, or -1 */
 #endif
 void seq_set_gate(seq_t *s, int trk, int gate);
 /* patterns */

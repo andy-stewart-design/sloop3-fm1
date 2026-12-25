@@ -35,7 +35,14 @@ const whole = (pos) => Math.floor(pos / unit);
 function write(
   dsp,
   track,
-  { length = 16, div = 2, events = [], drums = +(track === 7) } = {},
+  {
+    length = 16,
+    div = 2,
+    events = [],
+    drums = +(track === 7),
+    swing = 0,
+    locks = [],
+  } = {},
   staged = false,
 ) {
   const data = new DataView(
@@ -44,19 +51,28 @@ function write(
     8 * events.length,
   );
   events.forEach(
-    ([tick, duration, pitch, velocity = 100, condition = 0], i) => {
+    ([tick, duration, pitch, velocity = 100, condition = 0, flags = 1], i) => {
       const at = i * 8;
       data.setUint16(at, tick, true);
       data.setUint16(at + 2, duration, true);
       data.setUint8(at + 4, pitch);
       data.setUint8(at + 5, velocity);
       data.setUint8(at + 6, condition);
-      data.setUint8(at + 7, 1);
+      data.setUint8(at + 7, flags);
     },
   );
+  new Uint8Array(dsp.memory.buffer, dsp.lock_buffer(), 96).set(locks.flat());
   return staged
-    ? dsp.stage_pattern(track, length, div, events.length, drums)
-    : dsp.pattern(track, length, div, events.length);
+    ? dsp.stage_pattern(
+        track,
+        length,
+        div,
+        events.length,
+        drums,
+        swing,
+        locks.length,
+      )
+    : dsp.pattern(track, length, div, events.length, swing, locks.length);
 }
 
 function stage(dsp, patterns) {
@@ -473,4 +489,90 @@ test("staging is copied and validated against the future kind, and stopped commi
       "stopped promotion installs copied, sorted events",
     ),
   );
+});
+
+test("pending repeats of an accented event keep their PCM through removal, division and tempo changes", () => {
+  const actual = instrument(120);
+  const reference = instrument(120);
+  for (const dsp of [actual, reference]) {
+    dsp.preset(0, 194);
+    dsp.param(0, 11, 0);
+    assert.equal(
+      write(dsp, 0, {
+        length: 32,
+        events: [[bar - 12, 96, 60, 100, 0, 4 | 32]],
+      }),
+      1,
+    );
+    dsp.transport(1);
+    render(dsp, crossing(120) - 1);
+    split(dsp, "ratchet started before the bar");
+    assert.equal(dsp.voices(), 1);
+    dsp.tempo(180);
+  }
+  stage(actual, { 0: { div: 9, swing: 100 } });
+  assert.equal(actual.commit_patterns(), 1);
+  assert.ok(
+    compare(
+      actual,
+      reference,
+      80,
+      "all three pending repeats retain their deadlines",
+    ),
+  );
+  assert.equal(actual.voices(), 0);
+});
+
+test("a same-kind preset or kit change cancels outstanding ratchet attacks", () => {
+  for (const [track, initial, next, pitch] of [
+    [0, 194, 0, 60],
+    [7, 153, 154, 0],
+  ]) {
+    const dsp = instrument(120);
+    dsp.preset(track, initial);
+    assert.equal(write(dsp, track, { events: [[0, 96, pitch, 100, 0, 4]] }), 1);
+    dsp.transport(1);
+    render(dsp, 2);
+    assert.ok(dsp.voices() > 0);
+    dsp.preset(track, next);
+    for (let i = 0; i < 96; i++) {
+      dsp.render();
+      assert.equal(dsp.voices(), 0, `track ${track} at block ${i}`);
+    }
+  }
+});
+
+test("a staged lock on a rest reconciles mid-step and live removal restores the latest assignment", () => {
+  const dsp = instrument(240);
+  dsp.preset(0, 194);
+  dsp.mixer(0, 0.7, 1, 0);
+  const rest = { length: 1, div: 9 };
+  assert.equal(write(dsp, 0, rest), 1);
+  dsp.transport(1);
+  dsp.note(0, 60, 100);
+  render(dsp, crossing(240) - 1);
+  stage(dsp, { 0: { ...rest, locks: [[0, 49, 0]] } });
+  split(dsp, "still on the first step of a two-bar grid");
+  assert.equal(dsp.commit_patterns(), 1);
+  function dominant(channel) {
+    render(dsp, 128);
+    const peaks = [0, 0];
+    for (let i = 0; i < 8; i++)
+      pcm(dsp).forEach((sample, j) => {
+        peaks[j % 2] = Math.max(peaks[j % 2], Math.abs(sample));
+      });
+    assert.equal(dsp.position(0), 0);
+    assert.equal(dsp.voices(), 1);
+    assert.ok(
+      peaks[channel] > 128 && peaks[channel] > 10 * peaks[1 - channel],
+      peaks,
+    );
+  }
+  dominant(0);
+  assert.equal(write(dsp, 0, { ...rest, locks: [[0, 49, 127]] }), 1);
+  dominant(1);
+  dsp.mixer(0, 0.7, -1, 0);
+  dominant(1); // The base edit must not punch through the lock.
+  assert.equal(write(dsp, 0, rest), 1);
+  dominant(0);
 });

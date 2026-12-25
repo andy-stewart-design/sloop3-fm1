@@ -213,8 +213,13 @@ GB_SMALL static void voice_go(gb_sound *s, int i, int fresh, gb_owner o, int t, 
     v->owner = o; v->age = s->next_age++;
     v->vel = vel; v->fine = fine; v->penv = 1.0f; v->eg = EG_ATT;
     v->pitch_tgt = (float)note;
-    float gn = (p->gain > 0.0f ? p->gain : 1.0f) * gb_db(0.5f * (float)gb_pv(p->p, SP_TRIM));
+    float gn = p->gain > 0.0f ? p->gain : 1.0f;
+#ifdef SLOOP_BROWSER
+    v->pan_l = v->pan_r = gn;                                         /* trim follows the effective patch at render */
+#else
+    gn *= gb_db(0.5f * (float)gb_pv(p->p, SP_TRIM));
     v->pan_l = v->pan_r = 0.70710678f * gn;                            /* (a part is mono, as SLOOP's) */
+#endif
     if (fresh) v->level = 1.0f;
     v->others = 0;
     for (int j = 0; j < GB_NVOICE; j++) if (j != i && s->v[j].state == V_ON && s->v[j].track == t) v->others = 1;
@@ -534,6 +539,12 @@ GB_HOT void snd_render_voices(gb_sound *s, gb_bus *b, int part, int nparts)
             if (v->kill == 0) alive = 0;
         }
         float *l = b->l[v->track], *r = b->r[v->track], pl = v->pan_l, pr = v->pan_r, pk = 0.0f;
+#ifdef SLOOP_BROWSER
+        /* Keep the trigger-time patch gain and the original multiplication order. */
+        float trim = gb_db(0.5f * (float)gb_pv(p->p, SP_TRIM));
+        pl = 0.70710678f * (pl * trim);
+        pr = 0.70710678f * (pr * trim);
+#endif
         if (!(live & (1u << v->track))) {                               /* the first voice of its track writes */
             live |= 1u << v->track;
             GB_UNROLL4

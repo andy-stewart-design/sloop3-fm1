@@ -5,8 +5,11 @@
 
 static Modulation routes[GB_NTRACK][5];
 static ModTime continuous, transport_time;
+static unsigned lock_mask[GB_NTRACK];
 
 void mod_reset(int track) { memset(routes[track], 0, sizeof routes[track]); }
+
+void mod_lock_mask(int track, unsigned ids) { lock_mask[track] = ids; }
 
 void mod_set(int track, int id, Modulation source)
 {
@@ -90,7 +93,8 @@ void mod_values(ModVoice *v, int track, const float base[6], float values[6], in
                 x = release(v->release_value[i], v->released * GB_ISR, m->release);
             }
         } else x = wave(m, v);
-        values[i + 1] = m->low + x * (m->high - m->low);
+        values[i + 1] = (lock_mask[track] & (1u << (i + 1))) ? base[i + 1]
+                                                            : m->low + x * (m->high - m->low);
     }
     if (gate) v->age += count;
     else v->released += count;

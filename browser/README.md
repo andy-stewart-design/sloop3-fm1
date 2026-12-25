@@ -11,7 +11,7 @@ From the firmware root with Python 3, Emscripten, clang and Node 24:
 python3 browser/build.py
 python3 browser/test_native.py
 python3 browser/test_jacquard.py
-node --test browser/test_worklet.mjs
+node --test browser/test_worklet.mjs browser/test_swap.mjs
 ```
 
 Override `EMCC` or `CC` to select the compilers. The build takes the engine
@@ -34,9 +34,11 @@ frames to the next quantum. The native sequencer advances once per block.
 
 The message port accepts arrays. Track indices are 0–7. Slots 0–6 start as
 synths and slot 7 as a kit. Any slot can take either kind of preset. Load
-sounds **before** patterns. A synth ↔ kit switch clears that slot's events
-but preserves length, division, mixer and phase. A same-kind change keeps
-events. Both cut the slot's voices and stolen tails, not shared FX returns.
+sounds **before** patterns. A synth ↔ kit switch clears that slot's events and locks
+but preserves length, division, swing, mixer and phase. A same-kind load keeps
+events; the sender must supply a compatible lock list with the final pattern.
+Both cut the slot's voices and stolen tails and cancel pending repeats, not
+shared FX returns.
 Drum notes are lane numbers 0–15, **not** MIDI pitches.
 
 | Command                                                              | Meaning                                                        |
@@ -48,13 +50,14 @@ Drum notes are lane numbers 0–15, **not** MIDI pitches.
 | `["lfo", track, id, source]`                                         | Set a Jacquard LFO with independent rate, clock and phase.     |
 | `["modulate", track, id, source]`                                    | Replace one Jacquard control's modulation (see below).         |
 | `["tempo", bpm]` / `["transport", on]` / `["fill", on]`              | 40–240 BPM, restart or stop, and latched fill.                 |
-| `["pattern", track, { length, division, bytes }]`                    | Immediately install one track pattern. See below.              |
+| `["swing", value]`                                                   | Global swing, integer 0–100.                                   |
+| `["pattern", track, { length, division, bytes, swing, locks }]`      | Immediately install one track pattern. See below.              |
 | `["mixer", track, { level, pan, mute }]`                             | Level 0–100, pan −100…100, sequence mute (not live input).     |
 | `["master", gain]` / `["resetLoudness"]` / `["panic"]`               | Adjust gain, reset measurement, or stop and silence voices.    |
 
 Send `["batch", commands]` to apply validated main-thread edits in order in
 one port callback, without rendering between commands. The allowed edits are
-`tempo`, `fill`, `master`, `preset`, `sends`, `mixer`, `param`, `lfo`,
+`tempo`, `swing`, `fill`, `master`, `preset`, `sends`, `mixer`, `param`, `lfo`,
 `modulate` and `pattern`. Batches cannot contain live input, transport,
 `panic`, `resetLoudness` or another batch. Live batches are not staged and
 do not roll back or receive an acknowledgement.
@@ -82,7 +85,7 @@ for the superseded score. The port reports `{ applied: version }` when a score
 takes effect. With transport stopped, a queue applies immediately; Stop and
 Panic also promote a waiting score without restarting.
 
-`score` is `{ bpm, tracks }` with eight ordered tracks. Each track is
+`score` is `{ bpm, swing, tracks }` (omitted swing defaults to 0) with eight ordered tracks. Each track is
 `{ drums, edits, defaults }`. `edits` starts with `preset`, then includes only
 parameter overrides (`param`, `lfo`, `modulate`) and any overridden `sends`
 (always include sends for kits), and ends with `mixer` followed by `pattern`.
@@ -95,10 +98,13 @@ The worklet stages all eight patterns on receipt and updates its diff as live
 edits arrive. It checks the bar before each native block refill, not while
 consuming cached PCM. At the crossing, it advances the old sequencer up to
 the bar, applies the precomputed strip changes, commits the new patterns
-together, then advances the rest of the block. Track phase and held notes
-survive on unchanged sounds; a changed preset cuts that slot's voices.
-Immediate replacement uses the ordinary pattern loader, which can release
-sequenced notes.
+together, then advances the rest of the block. Immediate edits use the same
+pattern installer. Both preserve track phase and latched gate and ratchet
+deadlines on unchanged sounds even across division changes. Deadlines follow
+tempo; new events use the installed grid, and changed locks reconcile at the
+current nominal step. Preset loads cut voices and repeats on that slot.
+Mute and Stop release sequenced gates and cancel repeats; Panic also clears
+voices and effects. This orders events, not PCM edits within a render block.
 
 Append the active score version to live batches, notes and hits to protect
 against races: `["batch", edits, baseVersion]`,
@@ -149,9 +155,35 @@ The original `modulate` command still accepts
 The pattern length is 1–128 steps. Division is a `SEQ_DIV_*` index from
 [seq.h](../seq/seq.h). `bytes` is a Uint8Array of up to 128 eight-byte records:
 start tick and duration (unsigned little-endian 16-bit each), pitch or lane,
-velocity, condition, and 1 (single trigger). A step is 96 local ticks.
-Wrap starts into the loop before sending. A changed pattern releases that
-track's sequenced notes; this is **not** a queued whole-score replacement.
+velocity, condition, and flags. A step is 96 local ticks. Wrap starts into the
+loop before sending. In the flags byte, bits 0–2 encode the total ratchet
+count (1–4), bit 4 enables outgoing slide (synth only), and bit 5 enables
+accent. All other bits must be zero. Accent forces full velocity on the first attack;
+repeats taper from the stored velocity. A slide needs a still-sounding sequenced mono
+source, not a preceding event in the replacement pattern.
+
+Per-track `swing` is an integer 0–100; add it to global swing and clamp to 100.
+Sequenced swing delays odd steps on straight divisions by up to 48 local ticks;
+triplet divisions ignore it. A launched ratchet keeps its original timing even
+if later edits change the swing, division or source event.
+
+`locks` is a Uint8Array of up to 32 three-byte records `[step, id, offset]`,
+strictly sorted by step and then control ID, without duplicates. Step indices
+are zero-based and must be within the visible loop. The offset is the integer
+value minus the control minimum. Use synth control IDs 0–11 or 15 when supported
+by the current engine (validated against the final preset for staged patterns).
+Strip IDs 48–53 are level, pan, chorus, delay, reverb and bipolar strip filter,
+respectively. Pan and strip filter have minimum −64; the other strip controls
+have minimum 0. All six use byte offsets 0–127. In particular, strip filter ID
+53 is not Jacquard's filter-mode control (ID 6).
+
+Omitted pattern `swing` and `locks` default to 0 and empty. The matching native
+entry points are `pattern(track, length, division, count, swing, nlocks)` and
+`stage_pattern(track, length, division, count, drums, swing, nlocks)`, with
+event records in `pattern_buffer()` and lock records in `lock_buffer()`
+for both calls. Locks follow nominal steps, not event onsets
+or conditions. They also work on rests and one-step loops. A numeric lock
+masks modulation at render time without replacing the route or restarting it.
 
 The port reports eight playheads in slot order while playing. A
 `["transport", true, generation]` Play includes that nonnegative safe integer

@@ -65,6 +65,9 @@ static void swap_pat(seq_pat *a, seq_pat *b)
 }
 static void edit(seq_t *s, int trk, int pat)          /* before an edit: what it was, for undo; redo forgotten */
 {
+#ifdef SLOOP_BROWSER
+    if (s->t[trk].cur == pat) s->t[trk].empty_lock_step = 0;
+#endif
     seq_hist *h = s->hist;
     if (!h) return;
     if (s->batch) { if (s->batch_done) return; s->batch_done = 1; }   /* one gesture, one undo */
@@ -79,6 +82,9 @@ int seq_undo(seq_t *s)
     if (!h || !h->n_undo) return 0;
     seq_snap *x = &h->h[--h->n_undo];
     swap_pat(&x->p, &s->t[x->trk].pat[x->pat]);
+#ifdef SLOOP_BROWSER
+    s->t[x->trk].empty_lock_step = 0;
+#endif
     h->n_redo++;
     return 1;
 }
@@ -88,6 +94,9 @@ int seq_redo(seq_t *s)
     if (!h || !h->n_redo) return 0;
     seq_snap *x = &h->h[h->n_undo++];
     swap_pat(&x->p, &s->t[x->trk].pat[x->pat]);
+#ifdef SLOOP_BROWSER
+    s->t[x->trk].empty_lock_step = 0;
+#endif
     h->n_redo--;
     return 1;
 }
@@ -184,6 +193,9 @@ SEQ_COLD void seq_locks_put(seq_t *s, int trk, int pat, const uint8_t *lk, int n
 {
     if (trk < 0 || trk >= SEQ_NTRK || pat < 0 || pat >= SEQ_NPAT) return;
     seq_pat *p = &s->t[trk].pat[pat];
+#ifdef SLOOP_BROWSER
+    if (s->t[trk].cur == pat) s->t[trk].empty_lock_step = 0;
+#endif
     p->nlock = 0;
     for (int i = 0; i < n && p->nlock < SEQ_LOCKS; i++)
         if (lk[3 * i] < p->steps && lk[3 * i + 1] < SEQ_LK_END) { seq_lock *l = &p->lk[p->nlock++]; l->step = lk[3 * i]; l->param = lk[3 * i + 1]; l->value = lk[3 * i + 2]; }
@@ -520,30 +532,24 @@ SEQ_COLD void seq_set_div(seq_t *s, int trk, int div)
 {
     seq_track *k = &s->t[trk];
     div = div < 0 ? 0 : div >= SEQ_NDIV ? SEQ_NDIV - 1 : div;
-    uint32_t og = global_of(k, k->origin), now = s->tick, se[16], ra[8];
+    uint32_t og = global_of(k, k->origin);
+#ifndef SLOOP_BROWSER
+    uint32_t now = s->tick, se[16], ra[8];
     for (int i = 0; i < 16; i++) se[i] = global_of(k, k->sounding[i].end);
     for (int i = 0; i < 8; i++) ra[i] = global_of(k, k->rat[i].at);
+#endif
     k->div = (uint8_t)div;
     k->origin = local_of(k, og);
+#ifndef SLOOP_BROWSER
     for (int i = 0; i < 16; i++) k->sounding[i].end = local_of(k, se[i]);
-#ifdef SLOOP_BROWSER
-    k->keep_ends = 0;
-#endif
     for (int i = 0; i < 8; i++) k->rat[i].at = local_of(k, ra[i] > now ? ra[i] : now);
+#endif
 }
 #ifdef SLOOP_BROWSER
 void seq_set_div_keep_ends(seq_t *s, int trk, int div)
 {
-    seq_track *k = &s->t[trk];
-    uint16_t keep = 0;
-    for (int i = 0; i < 16; i++) if (k->sounding[i].on) {
-        uint16_t bit = (uint16_t)(1u << i);
-        /* play_range releases at floor(global * num / den) > end, not >= end. */
-        if (!(k->keep_ends & bit)) k->sounding[i].global_end = global_of(k, k->sounding[i].end + 1u);
-        keep |= bit;
-    }
+    /* Browser deadlines are already latched in sequencer time. */
     seq_set_div(s, trk, div);
-    k->keep_ends = keep;
 }
 #endif
 void seq_set_gate(seq_t *s, int trk, int gate) { s->t[trk].gate = (uint8_t)(gate < 10 ? 10 : gate > 200 ? 200 : gate); }
@@ -554,14 +560,27 @@ void seq_set_swing(seq_t *s, int trk, int swing)
 }
 
 /* ---------------------------------------------------------------- transport */
-static void all_off(seq_t *s, int trk)
+static void stop_gestures(seq_t *s, int trk)
 {
     seq_track *k = &s->t[trk];
 #ifdef SLOOP_BROWSER
-    k->keep_ends = 0;
+    k->slide_slot = 0;
+    k->slide_source = 0;
+    for (int i = 0; i < k->rat_used; i++) k->rat[i].on = 0;
+    k->rat_used = 0;
 #endif
     for (int i = 0; i < 16; i++) if (k->sounding[i].on) { k->sounding[i].on = 0; if (s->note_off) s->note_off(s, trk, k->sounding[i].note); }
+#ifndef SLOOP_BROWSER
     for (int i = 0; i < 8; i++) k->rat[i].on = 0;
+#endif
+}
+static void all_off(seq_t *s, int trk)
+{
+    seq_track *k = &s->t[trk];
+    stop_gestures(s, trk);
+#ifdef SLOOP_BROWSER
+    k->empty_lock_step = 0;
+#endif
     if (k->lock_step >= 0) { k->lock_step = -1; if (s->locks) s->locks(s, trk, 0, 0); }
 }
 void seq_play(seq_t *s, int on)
@@ -607,7 +626,13 @@ void seq_queue(seq_t *s, int trk, int pat)   /* (in RAM: the main loop's quick c
         else s->t[t].next = s->t[t].cur == pat ? SEQ_NONE : (uint8_t)pat;
     }
 }
-void seq_mute(seq_t *s, int trk, int on) { s->t[trk].mute = (uint8_t)(on != 0); }
+void seq_mute(seq_t *s, int trk, int on)
+{
+#ifdef SLOOP_BROWSER
+    if (on) stop_gestures(s, trk);
+#endif
+    s->t[trk].mute = (uint8_t)(on != 0);
+}
 void seq_fill(seq_t *s, int on) { s->fill = (uint8_t)(on != 0); }
 void seq_fill_next_bar(seq_t *s) { s->fill_bar = s->playing ? seq_bar(s) + 2u : 1u; }   /* the bar after this one */
 static int filling(const seq_t *s, uint32_t t) { return s->fill || (s->fill_bar && t / SEQ_BAR + 1u == s->fill_bar); }
@@ -618,7 +643,15 @@ static uint32_t eff_tick(const seq_ev *e, uint32_t q, uint32_t len, uint32_t swi
 {
     int32_t t = e->tick, g = (t + SEQ_TPS / 2) / SEQ_TPS * SEQ_TPS;
     int32_t x = t + (g - t) * (int32_t)q / 100;
-    if (swing && ((g / SEQ_TPS) & 1)) x += (int32_t)(swing * (SEQ_TPS / 2) / 100u);
+    if (swing) {
+#ifdef SLOOP_BROWSER
+        /* An early step zero rounds to the loop end, but keeps step zero's parity. */
+        uint32_t step = ((uint32_t)g % len) / SEQ_TPS;
+#else
+        uint32_t step = (uint32_t)g / SEQ_TPS;
+#endif
+        if (step & 1u) x += (int32_t)(swing * (SEQ_TPS / 2) / 100u);
+    }
     return (uint32_t)(x % (int32_t)len);
 }
 static uint32_t rnd(seq_t *s) { uint32_t x = s->rnd; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return s->rnd = x; }
@@ -633,6 +666,28 @@ static int cond_ok(seq_t *s, uint8_t c, uint32_t t, uint32_t loop)
     if (c & SEQ_CYCLE) { uint32_t b = (c >> 3) & 7u, a = (c & 7u) + 1u; return b >= 2 && loop % b == a - 1u; }
     return 1;
 }
+static void step_locks(seq_t *s, int trk, uint32_t last)
+{
+    seq_track *k = &s->t[trk];
+    const seq_pat *p = &k->pat[k->cur];
+    /* the locks of the step playing now: applied when it starts, the sound's own values back after it */
+    if (p->nlock || k->lock_step >= 0) {
+        int step = (int)((last - k->origin) % plen(k) / SEQ_TPS);
+#ifdef SLOOP_BROWSER
+        if (k->lock_step < 0 && k->empty_lock_step == step + 1) return;
+#endif
+        if (step != k->lock_step) {
+            seq_lock here[SEQ_LOCKS]; int n = 0;
+            for (int i = 0; i < p->nlock; i++) if (p->lk[i].step == step) here[n++] = p->lk[i];
+            if (n || k->lock_step >= 0) { if (s->locks) s->locks(s, trk, here, n); }
+            k->lock_step = (int16_t)(n ? step : -1);
+#ifdef SLOOP_BROWSER
+            k->empty_lock_step = (uint8_t)(n ? 0 : step + 1);
+#endif
+        }
+    }
+}
+#ifndef SLOOP_BROWSER
 static void start_note(seq_t *s, int trk, int note, int vel, uint32_t t, uint32_t len)
 {
     seq_track *k = &s->t[trk];
@@ -642,9 +697,6 @@ static void start_note(seq_t *s, int trk, int note, int vel, uint32_t t, uint32_
     for (int j = 0; j < 16; j++) if (!k->sounding[j].on) { slot = j; break; }
     if (k->sounding[slot].on && s->note_off) s->note_off(s, trk, k->sounding[slot].note);   /* 16 at once: the first goes */
     k->sounding[slot].on = 1; k->sounding[slot].note = (uint8_t)note; k->sounding[slot].end = t + (len ? len : 1);
-#ifdef SLOOP_BROWSER
-    k->keep_ends &= (uint16_t)~(1u << slot);
-#endif
     if (s->note_on) s->note_on(s, trk, note, vel);
 }
 /* SLIDE: a note goes on until the next note of the pattern starts (and a little past it: the two touch); the note
@@ -680,21 +732,9 @@ static void play_range(seq_t *s, int trk, uint32_t a, uint32_t b)
     /* the ends first: a note played again on the tick where its last one ends is ended, then started */
     for (int i = 0; i < 16; i++)
         if (k->sounding[i].on && (int32_t)(k->sounding[i].end - b) < 0) {
-#ifdef SLOOP_BROWSER
-            if (k->keep_ends & (1u << i)) continue;
-#endif
             k->sounding[i].on = 0; if (s->note_off) s->note_off(s, trk, k->sounding[i].note);
         }
-    /* the locks of the step playing now: applied when it starts, the sound's own values back after it */
-    if (p->nlock || k->lock_step >= 0) {
-        int step = (int)(((b - 1u) - k->origin) % len / SEQ_TPS);
-        if (step != k->lock_step) {
-            seq_lock here[SEQ_LOCKS]; int n = 0;
-            for (int i = 0; i < p->nlock; i++) if (p->lk[i].step == step) here[n++] = p->lk[i];
-            if (n || k->lock_step >= 0) { if (s->locks) s->locks(s, trk, here, n); }
-            k->lock_step = (int16_t)(n ? step : -1);
-        }
-    }
+    step_locks(s, trk, b - 1u);
     /* the ratchets' later hits */
     for (int i = 0; i < 8; i++)
         if (k->rat[i].on && (int32_t)(k->rat[i].at - b) < 0) {
@@ -728,12 +768,14 @@ static void play_range(seq_t *s, int trk, uint32_t a, uint32_t b)
             }
     }
 }
+#endif
 /* the next point where a queued change happens, after a (the track's ticks; g: the sequencer's tick then) */
-static uint32_t global_of(const seq_track *k, uint32_t local)    /* a track's tick as the sequencer's (rounded up) */
+static uint32_t global_at(int div, uint32_t local)    /* a track's tick as the sequencer's (rounded up) */
 {
-    int d = k->div < SEQ_NDIV ? k->div : SEQ_DIV_16;
+    int d = div < SEQ_NDIV ? div : SEQ_DIV_16;
     return d == SEQ_DIV_16 ? local : (uint32_t)(((uint64_t)local * DIV_DEN[d] + DIV_NUM[d] - 1u) / DIV_NUM[d]);
 }
+static uint32_t global_of(const seq_track *k, uint32_t local) { return global_at(k->div, local); }
 /* (4.0.9) the loop's length in the sequencer's ticks: the longest track's pattern (TRACKS' bar.beat counts in it) */
 uint32_t seq_loop_ticks(const seq_t *s)
 {
@@ -755,6 +797,135 @@ static uint32_t change_point(const seq_t *s, int trk, uint32_t a, uint32_t g)
     uint32_t c = local_of(k, (g + SEQ_BAR - 1) / SEQ_BAR * SEQ_BAR);   /* the sequencer's next bar */
     return c > a ? c : a;
 }
+
+#ifdef SLOOP_BROWSER
+int seq_slide_source(const seq_t *s, int trk) { return (int)s->t[trk].slide_source - 1; }
+
+static void browser_off(seq_t *s, int trk, int slot)
+{
+    seq_track *k = &s->t[trk];
+    k->sounding[slot].on = 0;
+    if (k->slide_slot == slot + 1) k->slide_slot = 0;
+    if (s->note_off) s->note_off(s, trk, k->sounding[slot].note);
+}
+
+static void browser_on(seq_t *s, int trk, int note, int vel, int flags, uint32_t end)
+{
+    seq_track *k = &s->t[trk];
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (k->sounding[i].on && k->sounding[i].note == note) browser_off(s, trk, i);
+        if (slot < 0 && !k->sounding[i].on) slot = i;
+    }
+    if (slot < 0) { slot = 0; browser_off(s, trk, slot); }
+    int prev = (int)k->slide_slot - 1;
+    if (prev >= 0 && k->sounding[prev].on) {
+        k->slide_source = (uint8_t)(k->sounding[prev].note + 1);
+        vel |= SEQ_ON_SLID;
+    }
+    k->sounding[slot] = (seq_play_note){ .on = 1, .note = (uint8_t)note, .global_end = end };
+    if (s->note_on) s->note_on(s, trk, note, vel | ((flags & SEQ_ACCENT) ? SEQ_ON_ACC : 0));
+    if (!s->owns_note || s->owns_note(s, trk, note))
+        k->slide_slot = (flags & SEQ_SLIDE) ? (uint8_t)(slot + 1) : 0;
+    else if (prev < 0 || !s->owns_note(s, trk, k->sounding[prev].note))
+        k->slide_slot = 0;
+    k->slide_source = 0;
+}
+
+/* Latch overlap on the launching grid, including swing and nudge. A skipped onset never becomes a
+ * source or renews the overlap; a later pattern may use it only before the original release. */
+static uint32_t browser_slide_end(const seq_track *k, const seq_pat *p, uint32_t sw,
+                                  uint32_t size, uint32_t et, uint32_t t)
+{
+    uint32_t best = size;
+    for (int i = 0; i < p->n; i++) {
+        const seq_ev *other = &p->ev[i];
+        if (other->tick >= size) continue;
+        uint32_t next = eff_tick(other, (other->ratchet & SEQ_FREE) ? 0u : k->quant, size, sw);
+        uint32_t gap = (next + size - et) % size;
+        if (gap && gap < best) best = gap;
+    }
+    return best < size ? global_of(k, t + best + SEQ_TPS / 8u + 1u) : 0;
+}
+
+static void browser_events(seq_t *s, int trk, uint32_t a, uint32_t b)
+{
+    seq_track *k = &s->t[trk];
+    const seq_pat *p = &k->pat[k->cur];
+    if (!p->n) return;
+    uint32_t len = plen(k), r = (a - k->origin) % len, loop = (a - k->origin) / len;
+    uint32_t sw = (uint32_t)s->swing + k->swing;
+    if (sw > 100) sw = 100;
+    if (DIV_NUM[k->div < SEQ_NDIV ? k->div : SEQ_DIV_16] == 3) sw = 0;
+    for (int i = 0; i < p->n; i++) {
+        const seq_ev *e = &p->ev[i];
+        if (e->tick >= len) continue;
+        uint32_t et = eff_tick(e, (e->ratchet & SEQ_FREE) ? 0u : k->quant, len, sw);
+        uint32_t d = (et + len - r) % len, t = a + d;
+        if (t >= b || !cond_ok(s, e->cond, t, loop + (r + d >= len))) continue;
+        uint32_t nr = SEQ_RAT(e->ratchet), sd = SEQ_TPS;
+        if (sw && nr > 1) {
+            uint32_t o = sw * (SEQ_TPS / 2) / 100u;
+            sd = (step_of(p, e->tick) & 1) ? SEQ_TPS - o : SEQ_TPS + o;
+        }
+        uint32_t gap = sd / nr, l = nr > 1 && e->len >= gap ? gap * 3u / 4u : e->len;
+        if (k->gate && k->gate != 100) { l = l * k->gate / 100u; if (l < 4u) l = 4u; }
+        if (!l) l = 1;
+        uint32_t slide_end = (e->ratchet & SEQ_SLIDE) ? browser_slide_end(k, p, sw, len, et, t) : 0;
+        uint32_t end = global_of(k, t + l + 1u);
+        if (nr == 1 && slide_end) end = slide_end;
+        browser_on(s, trk, e->note, e->vel, e->ratchet, end);
+        if (nr > 1) {
+            unsigned j = 0;
+            while (j < k->rat_used && k->rat[j].on) j++;
+            if (j == sizeof k->rat / sizeof k->rat[0]) continue;
+            if (j == k->rat_used) k->rat_used++;
+            k->rat[j] = (seq_ratchet){
+                .at = global_of(k, t + gap + 1u), .local = t + gap, .slide_end = slide_end,
+                .len = (uint16_t)l, .on = 1, .note = e->note, .vel = e->vel, .flags = e->ratchet & SEQ_SLIDE,
+                .div = k->div, .gap = (uint8_t)gap, .hit = 1, .count = (uint8_t)nr
+            };
+        }
+    }
+}
+
+/* Keep the old lattice's onset/release thresholds even when no tick on the new lattice is due. */
+static void browser_tick(seq_t *s, int trk, uint32_t g)
+{
+    seq_track *k = &s->t[trk];
+    uint32_t a = local_of(k, g), b = local_of(k, g + 1u);
+    for (int i = 0; i < 16; i++)
+        if (k->sounding[i].on && (int32_t)(k->sounding[i].global_end - (g + 1u)) <= 0)
+            browser_off(s, trk, i);
+    if (a != b && k->next != SEQ_NONE && change_point(s, trk, a, g) == a) {
+        k->cur = k->next; k->next = SEQ_NONE; k->origin = a;
+        k->empty_lock_step = 0;
+        if (s->switched) s->switched(s, trk);
+    }
+    step_locks(s, trk, a);
+    if (k->mute) return;
+    for (unsigned i = 0; i < k->rat_used; i++) {
+        seq_ratchet *r = &k->rat[i];
+        if (!r->on || (int32_t)(r->at - (g + 1u)) > 0) continue;
+        int vel = r->vel * (8 - r->hit) / 8;
+        uint32_t end = global_at(r->div, r->local + r->len + 1u);
+        if (++r->hit == r->count) {
+            r->on = 0;
+            if ((int32_t)(r->slide_end - end) > 0 && r->slide_end) end = r->slide_end;
+        } else {
+            r->local += r->gap;
+            r->at = global_at(r->div, r->local + 1u);
+        }
+        browser_on(s, trk, r->note, vel ? vel : 1, r->flags, end);
+    }
+    while (k->rat_used && !k->rat[k->rat_used - 1].on) k->rat_used--;
+    /* The fastest clock can cross two local ticks at once; keep their onsets in order. */
+    for (uint32_t x = a; x != b; x++) {
+        if (x != a) step_locks(s, trk, x);
+        browser_events(s, trk, x, x + 1u);
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------- the song */
 uint32_t seq_song_bar(const seq_t *s)
@@ -854,7 +1025,7 @@ static void song_bar(seq_t *s, uint32_t bar)
             for (int t = 0; t < SEQ_NTRK; t++) {
                 seq_track *k = &s->t[t];
                 k->next = any ? s->song[i].pat[t] : SEQ_NONE;          /* (3.3.7: a change starts them all, together) */
-                k->mute = (uint8_t)((s->song[i].mute >> t) & 1u);
+                seq_mute(s, t, (s->song[i].mute >> t) & 1u);
             }
         }
     }
@@ -882,18 +1053,11 @@ void seq_advance_by(seq_t *s, uint64_t inc)
     uint32_t line = (a + SEQ_BAR - 1) / SEQ_BAR * SEQ_BAR;
     if (line < b && (s->song_rec || s->song_play)) song_bar(s, line / SEQ_BAR);
     for (int t = 0; t < SEQ_NTRK; t++) {
+#ifdef SLOOP_BROWSER
+        for (uint32_t g = a; g != b; g++) browser_tick(s, t, g);
+#else
         seq_track *k = &s->t[t];
         uint32_t x = local_of(k, a), lb = local_of(k, b);
-#ifdef SLOOP_BROWSER
-        /* A preserved deadline can fall between new local ticks. Visit only marked slots. */
-        for (unsigned keep = k->keep_ends; keep; keep &= keep - 1u) {
-            int i = __builtin_ctz(keep);
-            seq_play_note *n = &k->sounding[i];
-            if (n->on && (int32_t)(n->global_end - b) > 0) continue;
-            k->keep_ends &= (uint16_t)~(1u << i);
-            if (n->on) { n->on = 0; if (s->note_off) s->note_off(s, t, n->note); }
-        }
-#endif
         while (x < lb) {
             uint32_t y = lb;
             if (k->next != SEQ_NONE) {
@@ -911,6 +1075,7 @@ void seq_advance_by(seq_t *s, uint64_t inc)
             play_range(s, t, x, y);
             x = y;
         }
+#endif
     }
     s->tick = b;
     if (s->fill_bar && seq_bar(s) + 1u > s->fill_bar) s->fill_bar = 0;   /* that bar is over */

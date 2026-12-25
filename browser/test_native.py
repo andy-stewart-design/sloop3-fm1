@@ -4,6 +4,7 @@
 from array import array
 import ctypes as C
 import json
+import os
 from pathlib import Path
 import tempfile
 import sys
@@ -11,7 +12,7 @@ import struct
 
 sys.dont_write_bytecode = True
 
-from build import BROWSER, BUILD, EXPORTS, ROOT, WASM, build_native, run, sample_include
+from build import BROWSER, BUILD, CFLAGS, EXPORTS, ROOT, WASM, build_native, run, sample_include
 
 # Keep the event stream identical on both runtimes. Node also verifies the
 # public ABI; the native runner below supplies the reference PCM and counts.
@@ -35,7 +36,10 @@ assert.equal(x.lfo.length, 8);
 assert.equal(x.sends.length, 4);
 assert.equal(x.bar_due.length, 0);
 assert.equal(x.split_bar.length, 0);
-assert.equal(x.stage_pattern.length, 5);
+assert.equal(x.swing.length, 1);
+assert.equal(x.lock_buffer.length, 0);
+assert.equal(x.pattern.length, 6);
+assert.equal(x.stage_pattern.length, 7);
 assert.equal(x.commit_patterns.length, 0);
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = fs.openSync(process.argv[3], 'w');
@@ -52,9 +56,10 @@ for (const [label, events] of cases) {
         fs.writeSync(out, meter);
       }
     } else if (cmd === 'pattern' || cmd === 'stage_pattern') {
-      const [track, steps, div, bytes, expected, count, ...kind] = args;
+      const [track, steps, div, bytes, expected, count, swing, locks, ...kind] = args;
       new Uint8Array(x.memory.buffer, x.pattern_buffer(), 1024).set(bytes);
-      assert.equal(x[cmd](track, steps, div, count, ...kind), expected, label);
+      new Uint8Array(x.memory.buffer, x.lock_buffer(), 96).set(locks);
+      assert.equal(x[cmd](track, steps, div, count, ...kind, swing, locks.length / 3), expected, label);
     } else if (cmd === 'modulate' || cmd === 'lfo' || cmd === 'sends' ||
                cmd === 'split_bar' || cmd === 'commit_patterns') {
       assert.equal(x[cmd](...args.slice(0, -1)), args.at(-1), label);
@@ -111,6 +116,7 @@ def cases(synths, kits, jacquard):
         ('preset', 3, analog), ('param', 3, 11, 0), ('note', 3, 60, 95),
         ('voices', 1), ('render', 16), ('note', 3, 60, 0), ('render', 8), ('voices', 0)]
     yield from sequence_cases(reference, acid, first_kit)
+    yield from gesture_cases(reference, acid, first_kit)
     yield from jacquard_cases(jacquard)
     yield from lfo_cases(jacquard[0][0], reference, first_kit)
     # Fill the pool with modulated voices, then steal one from another slot.
@@ -192,14 +198,41 @@ def lfo_cases(base, reference, kit):
         ('panic',), ('tempo', 120)]
 
 
-def load(track, steps, division, *events, valid=1, count=None):
-    packed = b''.join(struct.pack('<HHBBBB', *event, 1) for event in events)
-    return ('pattern', track, steps, division, list(packed), valid, len(events) if count is None else count)
+def load(track, steps, division, *events, valid=1, count=None, swing=0, locks=()):
+    packed = b''.join(struct.pack('<HHBBBB', *(event if len(event) == 6 else (*event, 1))) for event in events)
+    return ('pattern', track, steps, division, list(packed), valid,
+            len(events) if count is None else count, swing, [x for lock in locks for x in lock])
 
 
-def stage(track, steps, division, drums, *events, valid=1, count=None):
-    _, *args = load(track, steps, division, *events, valid=valid, count=count)
+def stage(track, steps, division, drums, *events, **options):
+    _, *args = load(track, steps, division, *events, **options)
     return ('stage_pattern', *args, drums)
+
+
+def gesture_cases(reference, acid, kit):
+    yield 'ratchet survives removal and division change, but not mute', [
+        ('panic',), *(load(t, 16, 2) for t in range(8)),
+        ('tempo', 120), ('swing', 0), ('preset', 0, reference), ('param', 0, 11, 0),
+        ('mixer', 0, 0.7, 0, 0), load(0, 2, 2, (0, 96, 60, 96, 0, 4 | 32)),
+        ('transport', 1), ('render', 1), ('voices', 1),
+        load(0, 2, 9), ('render', 19), ('voices', 0), ('render', 9), ('voices', 1),
+        ('mixer', 0, 0.7, 0, 1), ('render', 2), ('mixer', 0, 0.7, 0, 0),
+        ('render', 100), ('voices', 0), ('panic',)]
+
+    yield 'swing, slide, accent and rest locks render on both reactors', [
+        ('preset', 0, acid), ('preset', 7, kit), ('swing', 30),
+        load(0, 4, 2, (0, 128, 60, 96, 0, 1 | 16), (96, 32, 64, 96, 0, 1 | 32),
+             swing=25, locks=((0, 8, 61), (1, 15, 64), (1, 49, 96), (2, 53, 80))),
+        load(7, 4, 2, (96, 48, 0, 100, 0, 2 | 32),
+             swing=50, locks=((0, 51, 20), (1, 48, 100))),
+        load(7, 4, 2, (0, 48, 0, 100, 0, 2 | 16), valid=0),
+        load(0, 4, 2, (0, 48, 60, 100, 0, 5), valid=0),
+        load(0, 4, 2, swing=101, valid=0),
+        load(0, 4, 2, locks=((0, 48, 0), (0, 48, 127)), valid=0),
+        load(7, 4, 2, locks=((0, 8, 100),), valid=0),
+        ('transport', 1), ('render', 128),
+        load(0, 4, 2, locks=((1, 49, 15),)), ('render', 128),
+        ('panic',), ('swing', 0), load(0, 16, 2), load(7, 16, 2)]
 
 
 def replacement_cases(reference, kit):
@@ -322,7 +355,7 @@ def sequence_cases(reference, acid, kit):
         load(1, 6, 2), ('position', 1, 1), ('position', 0, 1),
         ('tempo', 30), ('render', 120), ('position', 0, 1), ('position', 1, 1),
         ('tempo', 120), ('render', 48), ('position', 0, 0), ('position', 1, 2), ('voices', 1),
-        load(0, 2, 2), ('render', 8), ('voices', 0), ('position', 1, 2),
+        load(0, 2, 2), ('render', 8), ('voices', 1), ('position', 1, 2),
         ('transport', 0), ('position', 0, -1), ('position', 1, -1)]
 
     yield 'wrapped early nudge before loop; note lasts beyond the loop', [
@@ -405,6 +438,9 @@ def main():
         sys.exit('Run python3 browser/build.py first.')
     with tempfile.TemporaryDirectory(dir=BUILD) as temp:
         tmp = Path(temp)
+        gestures = tmp / 'gestures'
+        run(os.environ.get('CC', 'clang'), *CFLAGS, ROOT / 'seq/seq.c', ROOT / 'seq/test_gestures.c', '-o', gestures)
+        run(gestures)
         suite = preset_cases(tmp)
         sample_include(tmp)
         lib = tmp / 'native.so'
@@ -413,6 +449,11 @@ def main():
         native.render.restype = C.POINTER(C.c_int32 * 128)
         native.limiter.restype = C.c_float
         native.pattern_buffer.restype = C.POINTER(C.c_uint8 * 1024)
+        native.lock_buffer.restype = C.POINTER(C.c_uint8 * 96)
+        native.swing.argtypes = [C.c_int]
+        native.swing.restype = None
+        native.pattern.argtypes = [C.c_int] * 6
+        native.stage_pattern.argtypes = [C.c_int] * 7
         native.mixer.argtypes = [C.c_int, C.c_float, C.c_float, C.c_int]
         native.mixer.restype = None
         native.hit.argtypes = [C.c_int, C.c_int, C.c_int]
@@ -454,9 +495,10 @@ def main():
                                 assert channel_peaks[1] > 128 and channel_peaks[0] * 100 < channel_peaks[1], channel_peaks
                             error = max(error, max(abs(x - y) for x, y in zip(a, b)))
                     elif cmd in ('pattern', 'stage_pattern'):
-                        track, steps, div, data, expected, count, *kind = args
+                        track, steps, div, data, expected, count, swing, locks, *kind = args
                         native.pattern_buffer().contents[:len(data)] = data
-                        assert getattr(native, cmd)(track, steps, div, count, *kind) == expected, label
+                        native.lock_buffer().contents[:len(locks)] = locks
+                        assert getattr(native, cmd)(track, steps, div, count, *kind, swing, len(locks) // 3) == expected, label
                     elif cmd == 'lfo':
                         values = [float(arg) if isinstance(arg, str) else arg for arg in args[:-1]]
                         assert native.lfo(*values) == args[-1], label

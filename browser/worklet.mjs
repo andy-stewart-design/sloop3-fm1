@@ -206,6 +206,7 @@ class ChannelPeak {
 
 const batchActions = new Set([
   "tempo",
+  "swing",
   "fill",
   "master",
   "preset",
@@ -220,11 +221,20 @@ const batchActions = new Set([
 // Factory IDs from app/presets.h; the adapter's INIT and Jacquard IDs follow.
 const kitPreset = (id) => integerIn(id, 153, 189);
 const parameterActions = new Set(["param", "lfo", "modulate"]);
-const emptyPattern = { length: 16, division: 2, bytes: new Uint8Array(0) };
+const emptyBytes = new Uint8Array(0);
+const emptyPattern = { length: 16, division: 2, bytes: emptyBytes };
+const trackSwing = (pattern) =>
+  pattern.swing === undefined ? 0 : pattern.swing;
+const patternLocks = (pattern) =>
+  pattern.locks === undefined ? emptyBytes : pattern.locks;
+const scoreSwing = (score) => (score.swing === undefined ? 0 : score.swing);
 const nativeBpm = (bpm) => Math.max(40, Math.min(240, bpm | 0));
 const sameArray = (a, b) =>
   a.length === b.length && a.every((value, i) => value === b[i]);
-function checkPattern({ length, division, bytes }) {
+function checkPattern(pattern, drums) {
+  const { length, division, bytes } = pattern;
+  if (!integerIn(trackSwing(pattern), 0, 100))
+    throw new RangeError("Invalid sequence pattern swing");
   if (!integerIn(length, 1, 128) || !integerIn(division, 0, 9))
     throw new RangeError(
       "SLOOP rejected a sequence pattern: invalid length or division",
@@ -236,12 +246,34 @@ function checkPattern({ length, division, bytes }) {
     bytes.length > 128 * 8
   )
     throw new RangeError("Invalid sequence pattern bytes");
+  const locks = patternLocks(pattern);
+  if (!(locks instanceof Uint8Array) || locks.length % 3 || locks.length > 96)
+    throw new RangeError("Invalid sequence pattern lock bytes");
+  // The adapter also checks engine-specific raw ranges.
+  let previous = -1;
+  for (let i = 0; i < locks.length; i += 3) {
+    const step = locks[i],
+      id = locks[i + 1],
+      value = locks[i + 2];
+    const key = step * 256 + id;
+    if (
+      step >= length ||
+      key <= previous ||
+      !(integerIn(id, 48, 53)
+        ? value <= 127
+        : !drums && (id <= 11 || id === 15))
+    )
+      throw new RangeError("Invalid sequence pattern lock record");
+    previous = key;
+  }
 }
 
 const samePattern = (a, b) =>
   a.length === b.length &&
   a.division === b.division &&
-  sameArray(a.bytes, b.bytes);
+  trackSwing(a) === trackSwing(b) &&
+  sameArray(a.bytes, b.bytes) &&
+  sameArray(patternLocks(a), patternLocks(b));
 const sameMixer = (a, b) =>
   a?.level === b.level && a.pan === b.pan && a.mute === b.mute;
 
@@ -277,7 +309,11 @@ function rememberTrack(track, edit) {
       if (!integerIn(id, 0, 208)) break;
       const drums = kitPreset(id);
       if (track.drums !== drums)
-        track.pattern = { ...track.pattern, bytes: emptyPattern.bytes };
+        track.pattern = {
+          ...track.pattern,
+          bytes: emptyBytes,
+          locks: emptyBytes,
+        };
       track.drums = drums;
       track.preset = id;
       track.parameters.clear();
@@ -296,9 +332,10 @@ function rememberTrack(track, edit) {
 
 // The TS caller validates musical values. Check the shape, indices and
 // ordering of the wire snapshot before replacing the pending plan.
-function validateScore(score) {
+function validateScore(score, validateLocks) {
   if (
     !integerIn(score?.bpm, 40, 240) ||
+    !integerIn(scoreSwing(score), 0, 100) ||
     !Array.isArray(score.tracks) ||
     score.tracks.length !== trackCount
   )
@@ -338,7 +375,8 @@ function validateScore(score) {
       typeof mute !== "boolean"
     )
       throw new Error("Invalid replacement mixer");
-    checkPattern(pattern[2]);
+    checkPattern(pattern[2], drums);
+    validateLocks(preset[2], patternLocks(pattern[2]));
 
     for (const edit of [...edits.slice(1, -2), ...defaults]) {
       if (!Array.isArray(edit) || edit[1] !== index)
@@ -373,6 +411,8 @@ function scorePlan(active, score) {
   const edits = [];
   const { bpm } = score;
   if (active.bpm !== bpm) edits.push(["tempo", bpm]);
+  const swing = scoreSwing(score);
+  if (active.swing !== swing) edits.push(["swing", swing]);
   const tracks = score.tracks.map(({ edits: incoming, defaults }, i) => {
     const before = active.tracks[i];
     const next = { ...before, parameters: new Map(before.parameters) };
@@ -399,11 +439,11 @@ function scorePlan(active, score) {
     if (!samePattern(next.pattern, pattern[2])) add(pattern);
     return next;
   });
-  return { edits, state: { bpm, tracks } };
+  return { edits, state: { bpm, swing, tracks } };
 }
 
 // Only the worklet owns a DSP instance. Patterns use the native ABI's eight-byte
-// records: tick LE16, duration LE16, note, velocity, condition, 1.
+// records: tick LE16, duration LE16, note, velocity, condition, ratchet/slide/accent flags.
 export class Renderer {
   loudness = new Loudness();
   resetAtStart = false;
@@ -418,6 +458,7 @@ export class Renderer {
   pending;
   state = {
     bpm: 120,
+    swing: 0,
     tracks: Array.from({ length: trackCount }, (_, track) => ({
       drums: track === 7,
       parameters: new Map(),
@@ -440,6 +481,7 @@ export class Renderer {
       dsp.pattern_buffer(),
       128 * 8,
     );
+    this.locks = new Uint8Array(dsp.memory.buffer, dsp.lock_buffer(), 96);
     // One fixed interleaved PCM buffer, overwritten on every render.
     this.pcm = new Int32Array(
       dsp.memory.buffer,
@@ -524,6 +566,7 @@ export class Renderer {
   liveEdit(edit) {
     this.applyEdit(edit);
     if (edit[0] === "tempo") this.state.bpm = nativeBpm(edit[1]);
+    else if (edit[0] === "swing") this.state.swing = edit[1];
     else if (edit[0] !== "master" && edit[0] !== "fill") {
       const track = this.state.tracks[edit[1] | 0];
       if (track) rememberTrack(track, edit);
@@ -534,7 +577,14 @@ export class Renderer {
     if (!integerIn(version, 1, Number.MAX_SAFE_INTEGER))
       throw new RangeError("Invalid score version");
     if (version <= this.latestVersion) return;
-    validateScore(score);
+    validateScore(score, (preset, locks) => {
+      if (!locks.length) return;
+      this.locks.set(locks);
+      if (!this.dsp.validate_pattern_locks(preset, locks.length / 3))
+        throw new RangeError(
+          "Invalid sequence pattern lock for replacement preset",
+        );
+    });
     const next = {
       version,
       score,
@@ -573,13 +623,25 @@ export class Renderer {
 
   writePattern(track, pattern, drums) {
     const { length, division, bytes } = pattern;
-    checkPattern(pattern);
+    checkPattern(pattern, drums);
     this.records.set(bytes);
+    const locks = patternLocks(pattern);
+    this.locks.set(locks);
     const count = bytes.length / 8;
+    const swing = trackSwing(pattern),
+      nlocks = locks.length / 3;
     const ok =
       drums === undefined
-        ? this.dsp.pattern(track, length, division, count)
-        : this.dsp.stage_pattern(track, length, division, count, drums);
+        ? this.dsp.pattern(track, length, division, count, swing, nlocks)
+        : this.dsp.stage_pattern(
+            track,
+            length,
+            division,
+            count,
+            drums,
+            swing,
+            nlocks,
+          );
     if (!ok) throw new Error("SLOOP rejected a sequence pattern");
   }
 
@@ -588,6 +650,10 @@ export class Renderer {
     switch (action) {
       case "tempo":
         this.dsp.tempo(a);
+        break;
+      case "swing":
+        if (!integerIn(a, 0, 100)) throw new RangeError("Invalid swing");
+        this.dsp.swing(a);
         break;
       case "fill":
         this.dsp.fill(Number(a));

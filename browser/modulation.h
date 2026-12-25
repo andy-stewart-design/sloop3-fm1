@@ -25,6 +25,8 @@ typedef struct {
 } ModVoice;
 
 void mod_reset(int track);
+/* Locked knobs render their patch value, but their routes still advance. */
+void mod_lock_mask(int track, unsigned ids);
 void mod_set(int track, int id, Modulation source);
 void mod_clock(double played_bars, float bpm);
 void mod_play(void);
